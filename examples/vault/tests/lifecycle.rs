@@ -162,3 +162,38 @@ fn batch_payout_writes_an_entry_for_each_recipient() {
         assert_eq!(stored, Some(25));
     }
 }
+
+#[test]
+fn alternating_operations_match_an_integer_model() {
+    let (env, _owner, vault_id) = setup();
+    env.mock_all_auths();
+    let client = VaultClient::new(&env, &vault_id);
+
+    // (is_deposit, amount); the 500 withdrawal is an overdraft at that point.
+    let steps: [(bool, i128); 10] = [
+        (true, 100),
+        (false, 40),
+        (false, 60),
+        (true, 7),
+        (false, 500),
+        (true, 3),
+        (false, 10),
+        (true, 250),
+        (false, 250),
+        (true, 1),
+    ];
+    let mut model: i128 = 0;
+    for (is_deposit, amount) in steps {
+        if is_deposit {
+            client.deposit_checked(&amount);
+            model += amount;
+        } else if amount > model {
+            assert!(client.try_withdraw_checked(&amount).is_err());
+        } else {
+            client.withdraw_checked(&amount);
+            model -= amount;
+        }
+        assert_eq!(client.balance(), model);
+    }
+    assert_eq!(model, 1);
+}

@@ -135,3 +135,30 @@ fn zero_value_deposit_and_withdrawal_keep_the_balance_and_emit_zero_receipts() {
     );
     assert_eq!(client.balance(), 75);
 }
+
+#[test]
+fn batch_payout_writes_an_entry_for_each_recipient() {
+    let (env, _owner, vault_id) = setup();
+    let client = VaultClient::new(&env, &vault_id);
+    let recipients = soroban_sdk::vec![
+        &env,
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env)
+    ];
+
+    assert_eq!(client.batch_payout(&recipients, &25), 3);
+    for recipient in recipients.iter() {
+        let stored: Option<i128> =
+            env.as_contract(&vault_id, || env.storage().persistent().get(&recipient));
+        assert_eq!(stored, Some(25));
+    }
+
+    let empty: Vec<Address> = Vec::new(&env);
+    assert_eq!(client.batch_payout(&empty, &99), 0);
+    for recipient in recipients.iter() {
+        let stored: Option<i128> =
+            env.as_contract(&vault_id, || env.storage().persistent().get(&recipient));
+        assert_eq!(stored, Some(25));
+    }
+}

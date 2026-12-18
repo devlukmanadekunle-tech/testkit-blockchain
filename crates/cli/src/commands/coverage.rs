@@ -111,6 +111,17 @@ fn validate_manifest(path: &Path) -> Result<PathBuf, CliError> {
     Ok(canonical)
 }
 
+/// The report destination as the child sees it: a relative path is resolved
+/// against the manifest's directory, since the child runs there. Preflight,
+/// validation and the final message all use this one location.
+fn report_destination(args: &CoverageArgs, manifest: Option<&Path>) -> Option<PathBuf> {
+    let path = report_path(args)?;
+    Some(match manifest.and_then(Path::parent) {
+        Some(root) if path.is_relative() => root.join(path),
+        _ => path,
+    })
+}
+
 fn report_path(args: &CoverageArgs) -> Option<PathBuf> {
     args.output.clone().or_else(|| match args.format {
         Format::Lcov => Some("lcov.info".into()),
@@ -134,16 +145,7 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
         .as_deref()
         .map(validate_manifest)
         .transpose()?;
-    if let Some(path) = report_path(&args) {
-        let root = manifest
-            .as_deref()
-            .and_then(Path::parent)
-            .unwrap_or(Path::new("."));
-        let destination = if path.is_absolute() {
-            path
-        } else {
-            root.join(path)
-        };
+    if let Some(destination) = report_destination(&args, manifest.as_deref()) {
         if destination.exists() {
             return Err(CliError(format!(
                 "coverage output already exists at {}; remove it or select a different --output path",
@@ -181,11 +183,9 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
     }
 
     if matches!(args.format, Format::Json) {
-        let path = args
-            .output
-            .as_deref()
-            .unwrap_or(std::path::Path::new(JSON_OUTPUT_PATH));
-        let json = std::fs::read_to_string(path).map_err(|err| {
+        let path = report_destination(&args, manifest.as_deref())
+            .unwrap_or_else(|| PathBuf::from(JSON_OUTPUT_PATH));
+        let json = std::fs::read_to_string(&path).map_err(|err| {
             CliError(format!(
                 "cargo llvm-cov succeeded but {} could not be read: {err}",
                 path.display()
@@ -905,6 +905,37 @@ mod tests {
         assert_eq!(
             no_color.to_string(),
             "CARGO_TERM_COLOR=never NO_COLOR=1 cargo llvm-cov test --color never --quiet"
+        );
+    }
+
+    #[test]
+    fn report_destination_resolves_against_the_manifest_directory() {
+        let manifest = Some(Path::new("/proj/Cargo.toml"));
+        let json = args(Format::Json, None, false);
+        assert_eq!(
+            report_destination(&json, manifest),
+            Some(PathBuf::from("/proj/coverage.json"))
+        );
+        assert_eq!(
+            report_destination(&json, None),
+            Some(PathBuf::from("coverage.json"))
+        );
+
+        let mut nested = args(Format::Json, None, false);
+        nested.output = Some("out/c.json".into());
+        assert_eq!(
+            report_destination(&nested, manifest),
+            Some(PathBuf::from("/proj/out/c.json"))
+        );
+
+        nested.output = Some("/abs/c.json".into());
+        assert_eq!(
+            report_destination(&nested, manifest),
+            Some(PathBuf::from("/abs/c.json"))
+        );
+        assert_eq!(
+            report_destination(&args(Format::Text, None, false), manifest),
+            None
         );
     }
 }

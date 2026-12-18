@@ -373,7 +373,13 @@ impl Invocation {
         }
         let mut push = |arg: &str| cargo_args.push(arg.to_string());
 
-        match args.format {
+        // `--open` implies HTML, so pick destination flags for that format.
+        let format = if args.open && matches!(args.format, Format::Text) {
+            Format::Html
+        } else {
+            args.format
+        };
+        match format {
             Format::Text => {
                 if let Some(path) = &args.output {
                     push("--output-path");
@@ -427,9 +433,6 @@ impl Invocation {
         }
 
         if args.open {
-            if !matches!(args.format, Format::Html) {
-                push("--html");
-            }
             push("--open");
         }
 
@@ -952,5 +955,28 @@ mod tests {
         assert!(err.0.contains("--format json"), "{err}");
         assert!(Invocation::new(&args(Format::Json, None, false), normal()).is_ok());
         assert!(Invocation::new(&args(Format::Html, None, true), normal()).is_ok());
+    }
+
+    #[test]
+    fn implicit_and_explicit_html_open_use_the_same_directory_arguments() {
+        let mut implicit = args(Format::Text, None, true);
+        implicit.output = Some("report".into());
+        let mut explicit = args(Format::Html, None, true);
+        explicit.output = Some("report".into());
+        let implicit = cargo_args(&implicit, normal());
+        assert_eq!(implicit, cargo_args(&explicit, normal()));
+        assert!(implicit
+            .windows(2)
+            .any(|pair| pair == ["--output-dir", "report"]));
+        assert!(!implicit.iter().any(|arg| arg == "--output-path"));
+    }
+
+    #[test]
+    fn text_file_report_keeps_the_output_path_flag() {
+        let mut request = args(Format::Text, None, false);
+        request.output = Some("report.txt".into());
+        assert!(cargo_args(&request, normal())
+            .windows(2)
+            .any(|pair| pair == ["--output-path", "report.txt"]));
     }
 }

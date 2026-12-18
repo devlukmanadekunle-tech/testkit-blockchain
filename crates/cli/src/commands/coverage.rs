@@ -111,6 +111,34 @@ fn validate_manifest(path: &Path) -> Result<PathBuf, CliError> {
     Ok(canonical)
 }
 
+/// The report destination as the child sees it: a relative path is resolved
+/// against the manifest's directory, since the child runs there.
+fn report_destination(args: &CoverageArgs, manifest: Option<&Path>) -> Option<PathBuf> {
+    let path = report_path(args)?;
+    Some(match manifest.and_then(Path::parent) {
+        Some(root) if path.is_relative() => root.join(path),
+        _ => path,
+    })
+}
+
+/// A successful LCOV run must leave a readable, nonempty report behind.
+fn check_lcov_artifact(path: &Path) -> Result<(), CliError> {
+    let unreadable = |err: std::io::Error| {
+        CliError(format!(
+            "cargo llvm-cov succeeded but the LCOV report {} could not be read: {err}",
+            path.display()
+        ))
+    };
+    let meta = std::fs::metadata(path).map_err(unreadable)?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(CliError(format!(
+            "cargo llvm-cov succeeded but the LCOV report {} is empty or not a file",
+            path.display()
+        )));
+    }
+    std::fs::File::open(path).map(|_| ()).map_err(unreadable)
+}
+
 fn report_path(args: &CoverageArgs) -> Option<PathBuf> {
     args.output.clone().or_else(|| match args.format {
         Format::Lcov => Some("lcov.info".into()),
@@ -178,6 +206,12 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
             "coverage run failed (cargo llvm-cov exited with {:?})",
             output.status.code(),
         )));
+    }
+
+    if matches!(args.format, Format::Lcov) {
+        if let Some(path) = report_destination(&args, manifest.as_deref()) {
+            check_lcov_artifact(&path)?;
+        }
     }
 
     if matches!(args.format, Format::Json) {
@@ -905,6 +939,38 @@ mod tests {
         assert_eq!(
             no_color.to_string(),
             "CARGO_TERM_COLOR=never NO_COLOR=1 cargo llvm-cov test --color never --quiet"
+        );
+    }
+
+    #[test]
+    fn lcov_artifact_must_exist_and_be_nonempty() {
+        let base = std::env::temp_dir().join(format!("testkit-lcov-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let missing = base.join("missing.info");
+        let empty = base.join("empty.info");
+        let custom = base.join("custom.info");
+        std::fs::write(&empty, "").unwrap();
+        std::fs::write(&custom, "TN:\nend_of_record\n").unwrap();
+
+        let err = check_lcov_artifact(&missing).expect_err("no report was written");
+        assert!(err.0.contains("missing.info"), "{err}");
+        let err = check_lcov_artifact(&empty).expect_err("empty report");
+        assert!(err.0.contains("empty"), "{err}");
+        assert!(check_lcov_artifact(&custom).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lcov_destination_follows_the_output_flag_and_manifest() {
+        let mut request = args(Format::Lcov, None, false);
+        assert_eq!(
+            report_destination(&request, None),
+            Some(PathBuf::from("lcov.info"))
+        );
+        request.output = Some("out/custom.info".into());
+        assert_eq!(
+            report_destination(&request, Some(Path::new("/proj/Cargo.toml"))),
+            Some(PathBuf::from("/proj/out/custom.info"))
         );
     }
 }

@@ -209,6 +209,10 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Largest allowed gap, in percentage points, between a reported `percent`
+/// and the value recomputed from `covered` and `count`.
+const PERCENT_TOLERANCE: f64 = 0.01;
+
 /// Totals for one coverage metric (lines, functions or regions) from a
 /// coverage JSON summary.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -329,6 +333,18 @@ fn metric_totals(totals: &serde_json::Value, metric: &str) -> Result<MetricTotal
     }
     if !(0.0..=100.0).contains(&percent) {
         return Err(format!("`{path}.percent` ({percent}) is outside 0..=100"));
+    }
+    // An empty metric reports 0 percent. Otherwise the figure must match
+    // `covered / count` within PERCENT_TOLERANCE (reports round their output).
+    let expected = if count == 0 {
+        0.0
+    } else {
+        covered as f64 * 100.0 / count as f64
+    };
+    if (percent - expected).abs() > PERCENT_TOLERANCE {
+        return Err(format!(
+            "`{path}.percent` ({percent}) contradicts `{path}.covered`/`{path}.count` ({covered}/{count}), expected about {expected:.2}"
+        ));
     }
     Ok(MetricTotals {
         count,
@@ -936,5 +952,28 @@ mod tests {
             assert!(err.contains(&format!("{bad:?}")), "{bad}: {err}");
         }
         assert!(rejection(&SAMPLE.replace("\"2.0.1\"", "\"3.0.0\"")).contains("unsupported"));
+    }
+
+    #[test]
+    fn percent_must_agree_with_covered_and_count() {
+        let one_third = SAMPLE.replace(
+            LINES,
+            r#""lines": {"count": 3, "covered": 1, "percent": 33.33}"#,
+        );
+        assert!(validate_json_summary(&one_third).is_ok());
+
+        let contradictory = SAMPLE.replace(
+            LINES,
+            r#""lines": {"count": 4, "covered": 1, "percent": 100}"#,
+        );
+        let err = rejection(&contradictory);
+        assert!(err.contains("data[0].totals.lines.percent"), "{err}");
+        assert!(err.contains("contradicts"), "{err}");
+
+        let huge = SAMPLE.replace(
+            LINES,
+            r#""lines": {"count": 18446744073709551615, "covered": 18446744073709551615, "percent": 100}"#,
+        );
+        assert!(validate_json_summary(&huge).is_ok());
     }
 }

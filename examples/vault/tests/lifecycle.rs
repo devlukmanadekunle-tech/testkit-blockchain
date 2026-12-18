@@ -197,3 +197,27 @@ fn alternating_operations_match_an_integer_model() {
     }
     assert_eq!(model, 1);
 }
+
+#[test]
+fn count_paid_counts_only_recipients_with_records() {
+    let (env, _owner, vault_id) = setup();
+    let client = VaultClient::new(&env, &vault_id);
+    let paid_a = Address::generate(&env);
+    let paid_b = Address::generate(&env);
+    let missing = Address::generate(&env);
+    client.batch_payout(
+        &soroban_sdk::vec![&env, paid_a.clone(), paid_b.clone()],
+        &10,
+    );
+
+    let mixed = soroban_sdk::vec![&env, paid_a.clone(), missing, paid_b.clone()];
+    assert_eq!(client.count_paid(&mixed), 2);
+
+    let empty: Vec<Address> = Vec::new(&env);
+    assert_eq!(client.count_paid(&empty), 0);
+    for recipient in [paid_a, paid_b] {
+        let stored: Option<i128> =
+            env.as_contract(&vault_id, || env.storage().persistent().get(&recipient));
+        assert_eq!(stored, Some(10));
+    }
+}

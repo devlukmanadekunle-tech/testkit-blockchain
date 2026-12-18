@@ -262,10 +262,29 @@ pub fn validate_json_summary(json: &str) -> Result<MetricTotals, String> {
         .get("version")
         .and_then(|v| v.as_str())
         .ok_or("missing string field `version`")?;
-    if version.split('.').next() != Some("2") {
-        return Err(format!(
-            "unsupported export `version` {version:?}, expected 2.x"
-        ));
+    // The documented shape is `<major>.<minor>.<patch>`, all numeric.
+    let parts: Option<Vec<u64>> = version
+        .split('.')
+        .map(|part| {
+            if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
+                part.parse().ok()
+            } else {
+                None
+            }
+        })
+        .collect();
+    match parts.as_deref() {
+        Some([2, _, _]) => {}
+        Some([_, _, _]) => {
+            return Err(format!(
+                "unsupported export `version` {version:?}, expected 2.x"
+            ));
+        }
+        _ => {
+            return Err(format!(
+                "malformed export `version` {version:?}, expected numeric 2.<minor>.<patch>"
+            ));
+        }
     }
 
     let entry = root
@@ -906,5 +925,16 @@ mod tests {
             no_color.to_string(),
             "CARGO_TERM_COLOR=never NO_COLOR=1 cargo llvm-cov test --color never --quiet"
         );
+    }
+
+    #[test]
+    fn export_version_must_be_numeric_major_minor_patch() {
+        assert!(validate_json_summary(&SAMPLE.replace("\"2.0.1\"", "\"2.7.19\"")).is_ok());
+        for bad in ["2.invalid", "2", "", "2.0", "2.0.1.9", "2..1", "2.0.-1"] {
+            let err = rejection(&SAMPLE.replace("\"2.0.1\"", &format!("\"{bad}\"")));
+            assert!(err.contains("malformed"), "{bad}: {err}");
+            assert!(err.contains(&format!("{bad:?}")), "{bad}: {err}");
+        }
+        assert!(rejection(&SAMPLE.replace("\"2.0.1\"", "\"3.0.0\"")).contains("unsupported"));
     }
 }

@@ -151,6 +151,10 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
             )));
         }
     }
+    let invocation = match manifest.as_deref() {
+        Some(manifest) => with_resolved_manifest(invocation, manifest),
+        None => invocation,
+    };
     check_llvm_cov_version()?;
     if args.open {
         ensure_opener_available()?;
@@ -207,6 +211,18 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
     }
 
     Ok(())
+}
+
+/// Replaces the forwarded `--manifest-path` value with the resolved manifest.
+/// The child runs inside the manifest's directory, where the path the user
+/// typed relative to the caller would point at the wrong place.
+fn with_resolved_manifest(mut invocation: Invocation, manifest: &Path) -> Invocation {
+    if let Some(position) = invocation.args.iter().position(|a| a == "--manifest-path") {
+        if let Some(value) = invocation.args.get_mut(position + 1) {
+            *value = manifest.to_string_lossy().into_owned();
+        }
+    }
+    invocation
 }
 
 /// Totals for one coverage metric (lines, functions or regions) from a
@@ -906,5 +922,29 @@ mod tests {
             no_color.to_string(),
             "CARGO_TERM_COLOR=never NO_COLOR=1 cargo llvm-cov test --color never --quiet"
         );
+    }
+
+    #[test]
+    fn manifest_path_is_resolved_for_the_child_directory() {
+        let mut request = args(Format::Text, None, false);
+        request.manifest_path = Some("examples/my vault/Cargo.toml".into());
+        let resolved = with_resolved_manifest(
+            Invocation::new(&request, normal()).unwrap(),
+            Path::new("/work/examples/my vault/Cargo.toml"),
+        );
+        assert!(resolved
+            .args
+            .windows(2)
+            .any(|w| w == ["--manifest-path", "/work/examples/my vault/Cargo.toml"]));
+
+        request.manifest_path = Some("/abs/Cargo.toml".into());
+        let absolute = with_resolved_manifest(
+            Invocation::new(&request, normal()).unwrap(),
+            Path::new("/abs/Cargo.toml"),
+        );
+        assert!(absolute
+            .args
+            .windows(2)
+            .any(|w| w == ["--manifest-path", "/abs/Cargo.toml"]));
     }
 }

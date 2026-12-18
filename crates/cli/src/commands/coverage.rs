@@ -111,6 +111,23 @@ fn validate_manifest(path: &Path) -> Result<PathBuf, CliError> {
     Ok(canonical)
 }
 
+/// Where `--format html` writes when `--output` is not given.
+const DEFAULT_HTML_DIR: &str = "target/llvm-cov/html";
+
+/// The HTML report's entry page for the effective destination, relative to
+/// the manifest's directory when `--manifest-path` moves the child there.
+fn html_index_path(args: &CoverageArgs, manifest: Option<&Path>) -> PathBuf {
+    let dir = args
+        .output
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_HTML_DIR));
+    let dir = match manifest.and_then(Path::parent) {
+        Some(root) if dir.is_relative() => root.join(dir),
+        _ => dir,
+    };
+    dir.join("index.html")
+}
+
 fn report_path(args: &CoverageArgs) -> Option<PathBuf> {
     args.output.clone().or_else(|| match args.format {
         Format::Lcov => Some("lcov.info".into()),
@@ -156,8 +173,9 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
         None => invocation,
     };
     check_llvm_cov_version()?;
+    let index = html_index_path(&args, manifest.as_deref());
     if args.open {
-        ensure_opener_available()?;
+        ensure_opener_available(&index)?;
     }
     out.detail(format!("running: {invocation}"));
     let mut command = invocation.command();
@@ -174,8 +192,9 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
     if !output.status.success() {
         if args.open {
             return Err(CliError(format!(
-                "coverage run or HTML browser launch failed (cargo llvm-cov exited with {:?}); try without --open, then open target/llvm-cov/html/index.html manually; check your browser configuration",
+                "coverage run or HTML browser launch failed (cargo llvm-cov exited with {:?}); try without --open, then open {} manually; check your browser configuration",
                 output.status.code(),
+                index.display(),
             )));
         }
         return Err(CliError(format!(
@@ -560,7 +579,7 @@ fn check_llvm_cov_version() -> Result<(), CliError> {
 /// Check for the platform's browser opener before running coverage, so that
 /// a missing opener produces a concrete diagnostic instead of a cryptic
 /// non-zero exit status from cargo-llvm-cov. Does not contact the network.
-fn ensure_opener_available() -> Result<(), CliError> {
+fn ensure_opener_available(index: &Path) -> Result<(), CliError> {
     #[cfg(target_os = "windows")]
     let opener = "cmd.exe";
     #[cfg(target_os = "macos")]
@@ -573,7 +592,8 @@ fn ensure_opener_available() -> Result<(), CliError> {
         .unwrap_or(false);
     if !available {
         return Err(CliError(format!(
-            "--open needs {opener} in PATH on this platform; install the opener or omit --open and open target/llvm-cov/html/index.html manually"
+            "--open needs {opener} in PATH on this platform; install the opener or omit --open and open {} manually",
+            index.display()
         )));
     }
     Ok(())
@@ -989,5 +1009,30 @@ mod tests {
         let cmd = invocation.command();
         let forwarded: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(forwarded, invocation.args);
+    }
+
+    #[test]
+    fn html_index_advice_follows_the_selected_destination() {
+        let default = args(Format::Html, None, true);
+        assert_eq!(
+            html_index_path(&default, None),
+            Path::new("target/llvm-cov/html/index.html")
+        );
+
+        let mut custom = args(Format::Html, None, true);
+        custom.output = Some("out/cov".into());
+        assert_eq!(
+            html_index_path(&custom, None),
+            Path::new("out/cov/index.html")
+        );
+        assert_eq!(
+            html_index_path(&custom, Some(Path::new("/work/Cargo.toml"))),
+            Path::new("/work/out/cov/index.html")
+        );
+        custom.output = Some("/abs/cov".into());
+        assert_eq!(
+            html_index_path(&custom, Some(Path::new("/work/Cargo.toml"))),
+            Path::new("/abs/cov/index.html")
+        );
     }
 }

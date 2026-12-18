@@ -64,6 +64,9 @@ Options:
       --offline
           Run cargo offline, using only already-downloaded dependencies
 
+      --dry-run-json
+          Print the invocation as one JSON document, then exit without running it
+
   -h, --help
           Print help (see a summary with '-h')
 

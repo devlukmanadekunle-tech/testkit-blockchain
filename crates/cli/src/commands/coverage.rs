@@ -74,6 +74,9 @@ pub struct CoverageArgs {
     /// Run cargo offline, using only already-downloaded dependencies
     #[arg(long)]
     offline: bool,
+    /// Print the invocation as one JSON document, then exit without running it
+    #[arg(long)]
+    dry_run_json: bool,
     /// Arguments forwarded to the test binary after `--`.
     #[arg(last = true, num_args = 0.., allow_hyphen_values = true)]
     test_args: Vec<String>,
@@ -142,6 +145,16 @@ fn check_lcov_artifact(path: &Path) -> Result<(), CliError> {
     std::fs::File::open(path).map(|_| ()).map_err(unreadable)
 }
 
+/// The directory a run would move into, as far as a dry run can tell without
+/// touching the filesystem: the parent of `--manifest-path`, when it has one.
+fn preview_working_dir(args: &CoverageArgs) -> Option<PathBuf> {
+    args.manifest_path
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
 fn report_path(args: &CoverageArgs) -> Option<PathBuf> {
     args.output.clone().or_else(|| match args.format {
         Format::Lcov => Some("lcov.info".into()),
@@ -154,6 +167,14 @@ fn report_path(args: &CoverageArgs) -> Option<PathBuf> {
 
 pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
     let invocation = Invocation::new(&args, out)?;
+
+    if args.dry_run_json {
+        println!(
+            "{}",
+            invocation.to_json(preview_working_dir(&args).as_deref())
+        );
+        return Ok(());
+    }
 
     if args.dry_run {
         println!("{invocation}");
@@ -489,6 +510,28 @@ impl Invocation {
         })
     }
 
+    /// A machine-readable preview: the program, the ordered argument array,
+    /// the explicit environment overrides (never the inherited environment)
+    /// and the working directory the child would use, if it changes.
+    pub fn to_json(&self, working_dir: Option<&Path>) -> serde_json::Value {
+        let env: serde_json::Map<String, serde_json::Value> = self
+            .envs
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.to_string(),
+                    serde_json::Value::String(value.to_string()),
+                )
+            })
+            .collect();
+        serde_json::json!({
+            "program": self.program,
+            "args": self.args,
+            "env": env,
+            "working_dir": working_dir.map(|dir| dir.to_string_lossy().into_owned()),
+        })
+    }
+
     /// The [`Command`] [`run`] spawns.
     pub fn command(&self) -> Command {
         let mut cmd = Command::new(self.program);
@@ -608,6 +651,7 @@ mod tests {
             packages: Vec::new(),
             tests: Vec::new(),
             offline: false,
+            dry_run_json: false,
             test_args: Vec::new(),
         }
     }
@@ -1021,5 +1065,38 @@ mod tests {
         let invocation = Invocation::new(&args(Format::Text, None, false), normal()).unwrap();
         assert!(invocation.envs.is_empty());
         assert_eq!(version_command(false).get_envs().count(), 0);
+    }
+
+    #[test]
+    fn json_preview_is_one_document_with_exact_argument_boundaries() {
+        let mut request = args(Format::Text, None, false);
+        request.test_args = vec!["two words".into(), String::new()];
+        request.manifest_path = Some("proj/Cargo.toml".into());
+        let invocation = Invocation::new(&request, out(Verbosity::Normal, false)).unwrap();
+        let text = invocation
+            .to_json(preview_working_dir(&request).as_deref())
+            .to_string();
+
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["program"], "cargo");
+        let forwarded: Vec<&str> = parsed["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        assert_eq!(forwarded, invocation.args);
+        assert!(forwarded.ends_with(&["--", "two words", ""]));
+        assert_eq!(parsed["working_dir"], "proj");
+        assert_eq!(parsed["env"].as_object().unwrap().len(), 2);
+        assert_eq!(parsed["env"]["NO_COLOR"], "1");
+    }
+
+    #[test]
+    fn json_preview_without_overrides_has_an_empty_env_and_no_directory() {
+        let invocation = Invocation::new(&args(Format::Text, None, false), normal()).unwrap();
+        let parsed = invocation.to_json(None);
+        assert!(parsed["env"].as_object().unwrap().is_empty());
+        assert!(parsed["working_dir"].is_null());
     }
 }

@@ -111,6 +111,39 @@ fn validate_manifest(path: &Path) -> Result<PathBuf, CliError> {
     Ok(canonical)
 }
 
+/// Where `--format html` writes when `--output` is not given.
+const DEFAULT_HTML_DIR: &str = "target/llvm-cov/html";
+
+/// True when the run produces an HTML report (`--open` implies HTML).
+fn wants_html(args: &CoverageArgs) -> bool {
+    matches!(args.format, Format::Html) || (args.open && matches!(args.format, Format::Text))
+}
+
+/// The HTML report's entry page for the effective destination, relative to
+/// the manifest's directory when `--manifest-path` moves the child there.
+fn html_index_path(args: &CoverageArgs, manifest: Option<&Path>) -> PathBuf {
+    let dir = args
+        .output
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_HTML_DIR));
+    let dir = match manifest.and_then(Path::parent) {
+        Some(root) if dir.is_relative() => root.join(dir),
+        _ => dir,
+    };
+    dir.join("index.html")
+}
+
+/// A successful HTML run must leave a browsable entry page behind.
+fn check_html_index(index: &Path) -> Result<(), CliError> {
+    if index.is_file() {
+        return Ok(());
+    }
+    Err(CliError(format!(
+        "cargo llvm-cov succeeded but the HTML report is incomplete: {} was not created",
+        index.display()
+    )))
+}
+
 /// The report destination as the child sees it: a relative path is resolved
 /// against the manifest's directory, since the child runs there. Preflight,
 /// validation and the final message all use this one location.
@@ -180,6 +213,10 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
             "coverage run failed (cargo llvm-cov exited with {:?})",
             output.status.code(),
         )));
+    }
+
+    if wants_html(&args) {
+        check_html_index(&html_index_path(&args, manifest.as_deref()))?;
     }
 
     if matches!(args.format, Format::Json) {
@@ -979,6 +1016,29 @@ mod tests {
         let both = std::env::join_paths([&plain, &exec]).unwrap();
         assert!(opener_in_path(Some(both.as_os_str()), "xdg-open"));
         assert!(!opener_in_path(None, "xdg-open"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn html_index_is_checked_at_the_effective_destination() {
+        let base = std::env::temp_dir().join(format!("testkit-html-{}", std::process::id()));
+        let empty_dir = base.join("empty");
+        let custom = base.join("custom");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::write(custom.join("index.html"), "<html></html>").unwrap();
+
+        let mut request = args(Format::Html, None, false);
+        request.output = Some(empty_dir);
+        let missing = html_index_path(&request, None);
+        let err = check_html_index(&missing).expect_err("directory without an index");
+        assert!(err.0.contains("index.html"), "{err}");
+
+        request.output = Some(custom);
+        assert!(check_html_index(&html_index_path(&request, None)).is_ok());
+        assert!(wants_html(&request));
+        assert!(wants_html(&args(Format::Text, None, true)));
+        assert!(!wants_html(&args(Format::Lcov, None, false)));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

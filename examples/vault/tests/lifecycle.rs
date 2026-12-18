@@ -2,7 +2,7 @@
 //! lifecycle: balances, emitted events, and the owner-only auth gate.
 
 use soroban_sdk::testutils::{Address as _, EnvTestConfig, Events as _, MockAuth, MockAuthInvoke};
-use soroban_sdk::{Address, Env, Event as _, IntoVal};
+use soroban_sdk::{Address, Env, Event as _, IntoVal, Vec};
 use vault::{Deposited, Vault, VaultClient, Withdrawn};
 
 fn setup() -> (Env, Address, Address) {
@@ -110,4 +110,28 @@ fn authorized_withdrawal_rejects_an_overdraft() {
         .try_withdraw_checked(&51)
         .is_err());
     assert_eq!(client.balance(), 50);
+}
+
+#[test]
+fn zero_value_deposit_and_withdrawal_keep_the_balance_and_emit_zero_receipts() {
+    let (env, _owner, vault_id) = setup();
+    env.mock_all_auths();
+    let client = VaultClient::new(&env, &vault_id);
+    client.deposit_checked(&75);
+
+    client.deposit_checked(&0);
+    let deposit_events = env.events().all();
+    assert_eq!(
+        deposit_events,
+        std::vec![Deposited { amount: 0 }.to_xdr(&env, &vault_id)],
+    );
+    assert_eq!(client.balance(), 75);
+
+    client.withdraw_checked(&0);
+    let withdrawal_events = env.events().all();
+    assert_eq!(
+        withdrawal_events,
+        std::vec![Withdrawn { amount: 0 }.to_xdr(&env, &vault_id)],
+    );
+    assert_eq!(client.balance(), 75);
 }

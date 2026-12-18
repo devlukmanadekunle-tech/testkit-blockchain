@@ -61,6 +61,9 @@ Options:
       --test <NAME>
           Integration test targets to cover; repeat to select multiple targets
 
+      --offline
+          Run cargo offline, using only already-downloaded dependencies
+
   -h, --help
           Print help (see a summary with '-h')
 

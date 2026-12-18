@@ -71,6 +71,9 @@ pub struct CoverageArgs {
     /// Integration test targets to cover; repeat to select multiple targets.
     #[arg(long = "test", value_name = "NAME")]
     tests: Vec<String>,
+    /// Run cargo offline, using only already-downloaded dependencies
+    #[arg(long)]
+    offline: bool,
     /// Arguments forwarded to the test binary after `--`.
     #[arg(last = true, num_args = 0.., allow_hyphen_values = true)]
     test_args: Vec<String>,
@@ -179,7 +182,7 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
             )));
         }
     }
-    check_llvm_cov_version()?;
+    check_llvm_cov_version(args.offline)?;
     if args.open {
         ensure_opener_available()?;
     }
@@ -463,6 +466,9 @@ impl Invocation {
             envs.push(("CARGO_TERM_COLOR", "never"));
             envs.push(("NO_COLOR", "1"));
         }
+        if args.offline {
+            envs.push(("CARGO_NET_OFFLINE", "true"));
+        }
         match out.verbosity {
             Verbosity::Quiet => push("--quiet"),
             Verbosity::Normal => {}
@@ -538,9 +544,19 @@ fn validate_version(output: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-fn check_llvm_cov_version() -> Result<(), CliError> {
-    let output = Command::new("cargo")
-        .args(["llvm-cov", "--version"])
+/// The `cargo llvm-cov --version` probe; offline when the run is, so both
+/// child commands see the same cargo network setting.
+fn version_command(offline: bool) -> Command {
+    let mut command = Command::new("cargo");
+    command.args(["llvm-cov", "--version"]);
+    if offline {
+        command.env("CARGO_NET_OFFLINE", "true");
+    }
+    command
+}
+
+fn check_llvm_cov_version(offline: bool) -> Result<(), CliError> {
+    let output = version_command(offline)
         .output()
         .map_err(|err| {
             CliError(format!(
@@ -591,6 +607,7 @@ mod tests {
             dry_run: false,
             packages: Vec::new(),
             tests: Vec::new(),
+            offline: false,
             test_args: Vec::new(),
         }
     }
@@ -972,5 +989,37 @@ mod tests {
             report_destination(&request, Some(Path::new("/proj/Cargo.toml"))),
             Some(PathBuf::from("/proj/out/custom.info"))
         );
+    }
+
+    #[test]
+    fn offline_sets_cargo_net_offline_for_both_commands() {
+        let mut request = args(Format::Text, None, false);
+        request.offline = true;
+        let invocation = Invocation::new(&request, normal()).unwrap();
+        assert_eq!(invocation.envs, [("CARGO_NET_OFFLINE", "true")]);
+        assert!(invocation
+            .to_string()
+            .starts_with("CARGO_NET_OFFLINE=true cargo llvm-cov test"));
+
+        let envs: Vec<_> = version_command(true)
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_str().unwrap().to_string(),
+                    v.map(|v| v.to_str().unwrap().to_string()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            envs,
+            [("CARGO_NET_OFFLINE".to_string(), Some("true".to_string()))]
+        );
+    }
+
+    #[test]
+    fn without_offline_the_parent_environment_is_left_alone() {
+        let invocation = Invocation::new(&args(Format::Text, None, false), normal()).unwrap();
+        assert!(invocation.envs.is_empty());
+        assert_eq!(version_command(false).get_envs().count(), 0);
     }
 }

@@ -473,14 +473,34 @@ impl Invocation {
     }
 }
 
-/// Shell-style: `NAME=value ... cargo llvm-cov test ...`. Arguments are
-/// printed as-is; none that [`Invocation::new`] builds contain spaces.
+/// Quotes `arg` for display so argument boundaries are unambiguous: plain
+/// words print as-is; anything else (spaces, quotes, the empty string) is
+/// wrapped in single quotes with embedded `'` written as `'\''`.
+fn shell_quote(arg: &str) -> String {
+    let plain = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./=:,@%+".contains(c));
+    if plain {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+/// Shell-style: `NAME=value ... cargo llvm-cov test ...`, with each argument
+/// quoted by [`shell_quote`] where needed. Display only; the child receives
+/// the original arguments.
 impl std::fmt::Display for Invocation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for (name, value) in &self.envs {
             write!(f, "{name}={value} ")?;
         }
-        write!(f, "{} {}", self.program, self.args.join(" "))
+        write!(f, "{}", self.program)?;
+        for arg in &self.args {
+            write!(f, " {}", shell_quote(arg))?;
+        }
+        Ok(())
     }
 }
 
@@ -946,5 +966,28 @@ mod tests {
             .args
             .windows(2)
             .any(|w| w == ["--manifest-path", "/abs/Cargo.toml"]));
+    }
+
+    #[test]
+    fn shell_quote_keeps_argument_boundaries_distinct() {
+        assert_eq!(shell_quote("--output-path"), "--output-path");
+        assert_eq!(shell_quote("build reports/a.txt"), "'build reports/a.txt'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn dry_run_display_quotes_but_the_child_gets_original_arguments() {
+        let mut request = args(Format::Text, None, false);
+        request.output = Some("build reports/a.txt".into());
+        request.test_args = vec!["two words".into(), String::new(), "it's".into()];
+        let invocation = Invocation::new(&request, normal()).unwrap();
+        assert_eq!(
+            invocation.to_string(),
+            "cargo llvm-cov test --output-path 'build reports/a.txt' -- 'two words' '' 'it'\\''s'"
+        );
+        let cmd = invocation.command();
+        let forwarded: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(forwarded, invocation.args);
     }
 }

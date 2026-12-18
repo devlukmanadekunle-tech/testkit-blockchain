@@ -336,6 +336,17 @@ fn metric_totals(totals: &serde_json::Value, metric: &str) -> Result<MetricTotal
     })
 }
 
+/// Returns `path` as UTF-8, or an error naming `flag`, so a path that cannot
+/// be forwarded exactly is rejected instead of silently replaced.
+fn utf8_arg<'a>(path: &'a Path, flag: &str) -> Result<&'a str, CliError> {
+    path.to_str().ok_or_else(|| {
+        CliError(format!(
+            "{flag} path {} is not valid UTF-8; rename it or choose a UTF-8 path",
+            path.display()
+        ))
+    })
+}
+
 /// Everything `coverage` hands to the OS for a run: the program, its
 /// arguments, and the environment variables it sets. Built by
 /// [`Invocation::new`] without touching the filesystem or spawning
@@ -369,7 +380,7 @@ impl Invocation {
         let mut cargo_args = vec!["llvm-cov".to_string(), "test".to_string()];
         if let Some(path) = &args.manifest_path {
             cargo_args.push("--manifest-path".into());
-            cargo_args.push(path.to_string_lossy().into_owned());
+            cargo_args.push(utf8_arg(path, "--manifest-path")?.to_string());
         }
         let mut push = |arg: &str| cargo_args.push(arg.to_string());
 
@@ -383,7 +394,7 @@ impl Invocation {
             Format::Text => {
                 if let Some(path) = &args.output {
                     push("--output-path");
-                    push(path.to_str().unwrap_or("coverage.txt"));
+                    push(utf8_arg(path, "--output")?);
                 }
             }
             Format::Lcov if args.open => {
@@ -396,19 +407,18 @@ impl Invocation {
             Format::Lcov => {
                 push("--lcov");
                 push("--output-path");
-                push(
+                push(utf8_arg(
                     args.output
                         .as_deref()
-                        .unwrap_or(std::path::Path::new("lcov.info"))
-                        .to_str()
-                        .unwrap_or("lcov.info"),
-                );
+                        .unwrap_or(std::path::Path::new("lcov.info")),
+                    "--output",
+                )?);
             }
             Format::Html => {
                 push("--html");
                 if let Some(path) = &args.output {
                     push("--output-dir");
-                    push(path.to_str().unwrap_or("target/llvm-cov/html"));
+                    push(utf8_arg(path, "--output")?);
                 }
             }
             Format::Json if args.open => {
@@ -422,13 +432,12 @@ impl Invocation {
                 push("--json");
                 push("--summary-only");
                 push("--output-path");
-                push(
+                push(utf8_arg(
                     args.output
                         .as_deref()
-                        .unwrap_or(std::path::Path::new(JSON_OUTPUT_PATH))
-                        .to_str()
-                        .unwrap_or(JSON_OUTPUT_PATH),
-                );
+                        .unwrap_or(std::path::Path::new(JSON_OUTPUT_PATH)),
+                    "--output",
+                )?);
             }
         }
 
@@ -978,5 +987,35 @@ mod tests {
         assert!(cargo_args(&request, normal())
             .windows(2)
             .any(|pair| pair == ["--output-path", "report.txt"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_are_rejected_instead_of_replaced() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = PathBuf::from(std::ffi::OsString::from_vec(vec![b'o', 0xff]));
+        for format in [Format::Text, Format::Lcov, Format::Html, Format::Json] {
+            let mut request = args(format, None, false);
+            request.output = Some(bad.clone());
+            let err = Invocation::new(&request, normal()).expect_err("non-UTF-8 output");
+            assert!(err.0.contains("not valid UTF-8"), "{err}");
+        }
+        let mut request = args(Format::Text, None, false);
+        request.manifest_path = Some(bad);
+        assert!(Invocation::new(&request, normal()).is_err());
+    }
+
+    #[test]
+    fn unicode_paths_with_spaces_pass_through_unchanged() {
+        let mut request = args(Format::Lcov, None, false);
+        request.output = Some("my reports/résumé lcov.info".into());
+        request.manifest_path = Some("my crate/Cargo.toml".into());
+        let cargo = cargo_args(&request, normal());
+        assert!(cargo
+            .windows(2)
+            .any(|pair| pair == ["--output-path", "my reports/résumé lcov.info"]));
+        assert!(cargo
+            .windows(2)
+            .any(|pair| pair == ["--manifest-path", "my crate/Cargo.toml"]));
     }
 }

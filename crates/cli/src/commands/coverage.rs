@@ -405,6 +405,13 @@ impl Invocation {
                     push(path.to_str().unwrap_or("target/llvm-cov/html"));
                 }
             }
+            Format::Json if args.open => {
+                return Err(CliError(
+                    "--open only applies to the HTML report; drop --open, or use \
+                     --format html instead of --format json"
+                        .to_string(),
+                ))
+            }
             Format::Json => {
                 push("--json");
                 push("--summary-only");
@@ -936,5 +943,14 @@ mod tests {
         for format in [Format::Lcov, Format::Html, Format::Json] {
             assert!(!forwards_stdout(&args(format, None, false)));
         }
+    }
+
+    #[test]
+    fn open_with_json_is_rejected_before_anything_runs() {
+        let err = Invocation::new(&args(Format::Json, None, true), normal())
+            .expect_err("--json and --html conflict in cargo-llvm-cov");
+        assert!(err.0.contains("--format json"), "{err}");
+        assert!(Invocation::new(&args(Format::Json, None, false), normal()).is_ok());
+        assert!(Invocation::new(&args(Format::Html, None, true), normal()).is_ok());
     }
 }

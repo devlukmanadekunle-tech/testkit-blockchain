@@ -186,14 +186,18 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
             )));
         }
     }
-    check_llvm_cov_version()?;
+    // The version preflight and the run itself share one working directory.
+    let workdir: Option<&Path> = manifest
+        .as_deref()
+        .map(|manifest| manifest.parent().unwrap_or(Path::new(".")));
+    check_llvm_cov_version(workdir)?;
     if args.open {
         ensure_opener_available()?;
     }
     out.detail(format!("running: {invocation}"));
     let mut command = invocation.command();
-    if let Some(manifest) = manifest.as_deref() {
-        command.current_dir(manifest.parent().unwrap_or(Path::new(".")));
+    if let Some(dir) = workdir {
+        command.current_dir(dir);
     }
     let output = command.output().map_err(|err| {
         CliError(format!(
@@ -541,9 +545,19 @@ fn validate_version(output: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-fn check_llvm_cov_version() -> Result<(), CliError> {
-    let output = Command::new("cargo")
-        .args(["llvm-cov", "--version"])
+/// The `cargo llvm-cov --version` probe, run in `dir` when given so it
+/// resolves the same project toolchain as the coverage run.
+fn version_command(dir: Option<&Path>) -> Command {
+    let mut command = Command::new("cargo");
+    command.args(["llvm-cov", "--version"]);
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    command
+}
+
+fn check_llvm_cov_version(dir: Option<&Path>) -> Result<(), CliError> {
+    let output = version_command(dir)
         .output()
         .map_err(|err| {
             CliError(format!(
@@ -1040,5 +1054,17 @@ mod tests {
         assert!(wants_html(&args(Format::Text, None, true)));
         assert!(!wants_html(&args(Format::Lcov, None, false)));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn version_preflight_runs_in_the_requested_directory() {
+        let external = version_command(Some(Path::new("/external/project")));
+        assert_eq!(
+            external.get_current_dir(),
+            Some(Path::new("/external/project"))
+        );
+        assert_eq!(version_command(None).get_current_dir(), None);
+        let args: Vec<_> = external.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args, ["llvm-cov", "--version"]);
     }
 }

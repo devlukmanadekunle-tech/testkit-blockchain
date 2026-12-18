@@ -71,6 +71,12 @@ pub struct CoverageArgs {
     /// Integration test targets to cover; repeat to select multiple targets.
     #[arg(long = "test", value_name = "NAME")]
     tests: Vec<String>,
+    /// Cargo features to enable; repeat to select multiple features
+    #[arg(long = "features", value_name = "FEATURES")]
+    features: Vec<String>,
+    /// Do not enable the package's default features
+    #[arg(long)]
+    no_default_features: bool,
     /// Arguments forwarded to the test binary after `--`.
     #[arg(last = true, num_args = 0.., allow_hyphen_values = true)]
     test_args: Vec<String>,
@@ -452,6 +458,14 @@ impl Invocation {
             push(test);
         }
 
+        for feature in &args.features {
+            push("--features");
+            push(feature);
+        }
+        if args.no_default_features {
+            push("--no-default-features");
+        }
+
         if let Some(pct) = args.fail_under {
             push("--fail-under-lines");
             push(&pct.to_string());
@@ -592,6 +606,8 @@ mod tests {
             dry_run: false,
             packages: Vec::new(),
             tests: Vec::new(),
+            features: Vec::new(),
+            no_default_features: false,
             test_args: Vec::new(),
         }
     }
@@ -975,5 +991,30 @@ mod tests {
             r#""lines": {"count": 18446744073709551615, "covered": 18446744073709551615, "percent": 100}"#,
         );
         assert!(validate_json_summary(&huge).is_ok());
+    }
+
+    #[test]
+    fn features_are_forwarded_before_the_harness_separator() {
+        let mut request = args(Format::Text, None, false);
+        request.packages = vec!["vault".into()];
+        request.features = vec!["testutils".into(), "extra".into()];
+        request.no_default_features = true;
+        request.test_args = vec!["--features".into()];
+        assert_eq!(
+            cargo_args(&request, normal()),
+            [
+                "llvm-cov",
+                "test",
+                "--package",
+                "vault",
+                "--features",
+                "testutils",
+                "--features",
+                "extra",
+                "--no-default-features",
+                "--",
+                "--features"
+            ]
+        );
     }
 }

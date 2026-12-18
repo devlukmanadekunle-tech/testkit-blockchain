@@ -180,6 +180,10 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
         )));
     }
 
+    if forwards_stdout(&args) {
+        forward_stdout(&output.stdout);
+    }
+
     if matches!(args.format, Format::Json) {
         let path = args
             .output
@@ -207,6 +211,20 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
     }
 
     Ok(())
+}
+
+/// True when a successful run's captured stdout is the report itself: the
+/// plain text format with no `--output` file and no browser launch.
+fn forwards_stdout(args: &CoverageArgs) -> bool {
+    matches!(args.format, Format::Text) && args.output.is_none() && !args.open
+}
+
+/// Writes the captured report to stdout. Diagnostics stay on stderr.
+fn forward_stdout(stdout: &[u8]) {
+    use std::io::Write;
+    let mut handle = std::io::stdout().lock();
+    let _ = handle.write_all(stdout);
+    let _ = handle.flush();
 }
 
 /// Totals for one coverage metric (lines, functions or regions) from a
@@ -906,5 +924,17 @@ mod tests {
             no_color.to_string(),
             "CARGO_TERM_COLOR=never NO_COLOR=1 cargo llvm-cov test --color never --quiet"
         );
+    }
+
+    #[test]
+    fn text_report_is_forwarded_only_without_a_file_or_browser() {
+        assert!(forwards_stdout(&args(Format::Text, None, false)));
+        assert!(!forwards_stdout(&args(Format::Text, None, true)));
+        let mut file_report = args(Format::Text, None, false);
+        file_report.output = Some("report.txt".into());
+        assert!(!forwards_stdout(&file_report));
+        for format in [Format::Lcov, Format::Html, Format::Json] {
+            assert!(!forwards_stdout(&args(format, None, false)));
+        }
     }
 }

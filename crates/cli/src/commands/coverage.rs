@@ -77,6 +77,9 @@ pub struct CoverageArgs {
     /// Print the invocation as one JSON document, then exit without running it
     #[arg(long)]
     dry_run_json: bool,
+    /// List files with no covered lines from a saved JSON summary, then exit
+    #[arg(long, value_name = "PATH")]
+    uncovered: Option<PathBuf>,
     /// Arguments forwarded to the test binary after `--`.
     #[arg(last = true, num_args = 0.., allow_hyphen_values = true)]
     test_args: Vec<String>,
@@ -166,6 +169,9 @@ fn report_path(args: &CoverageArgs) -> Option<PathBuf> {
 }
 
 pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
+    if let Some(summary) = &args.uncovered {
+        return report_uncovered(summary);
+    }
     let invocation = Invocation::new(&args, out)?;
 
     if args.dry_run_json {
@@ -342,6 +348,59 @@ pub fn validate_json_summary(json: &str) -> Result<MetricTotals, String> {
     metric_totals(totals, "functions")?;
     metric_totals(totals, "regions")?;
     Ok(lines)
+}
+
+/// Prints the wholly uncovered files of a saved summary, one per line. Needs
+/// neither cargo nor cargo-llvm-cov, and only reads `path`.
+fn report_uncovered(path: &Path) -> Result<(), CliError> {
+    let json = std::fs::read_to_string(path).map_err(|err| {
+        CliError(format!(
+            "cannot read coverage summary {}: {err}",
+            path.display()
+        ))
+    })?;
+    let files = uncovered_files(&json).map_err(|err| {
+        CliError(format!(
+            "{} is not a valid coverage summary: {err}",
+            path.display()
+        ))
+    })?;
+    for file in files {
+        println!("{file}");
+    }
+    Ok(())
+}
+
+/// Files of a valid summary that have instrumented lines but none covered.
+/// Files with zero instrumented lines are not reported.
+pub fn uncovered_files(json: &str) -> Result<Vec<String>, String> {
+    validate_json_summary(json)?;
+    let root: serde_json::Value =
+        serde_json::from_str(json).map_err(|err| format!("invalid JSON: {err}"))?;
+    let files = root
+        .pointer("/data/0/files")
+        .and_then(|v| v.as_array())
+        .ok_or("missing array field `data[0].files`")?;
+    let mut uncovered = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        let name = file
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("`data[0].files[{index}].filename` must be a string"))?;
+        let lines = file
+            .pointer("/summary/lines")
+            .ok_or_else(|| format!("`data[0].files[{index}].summary.lines` is missing"))?;
+        let field = |key: &str| {
+            lines
+                .get(key)
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| format!("`data[0].files[{index}].summary.lines.{key}` is invalid"))
+        };
+        if field("count")? > 0 && field("covered")? == 0 {
+            uncovered.push(name.to_string());
+        }
+    }
+    Ok(uncovered)
 }
 
 /// Parses and checks `data[0].totals.<metric>`.
@@ -652,6 +711,7 @@ mod tests {
             tests: Vec::new(),
             offline: false,
             dry_run_json: false,
+            uncovered: None,
             test_args: Vec::new(),
         }
     }
@@ -1098,5 +1158,50 @@ mod tests {
         let parsed = invocation.to_json(None);
         assert!(parsed["env"].as_object().unwrap().is_empty());
         assert!(parsed["working_dir"].is_null());
+    }
+
+    fn summary_with_files(files: serde_json::Value) -> String {
+        let zero = serde_json::json!({ "count": 0, "covered": 0, "percent": 0 });
+        serde_json::json!({
+            "type": "llvm.coverage.json.export",
+            "version": "2.0.1",
+            "data": [{
+                "files": files,
+                "totals": { "lines": zero, "functions": zero, "regions": zero }
+            }]
+        })
+        .to_string()
+    }
+
+    fn line_summary(name: &str, count: u64, covered: u64) -> serde_json::Value {
+        serde_json::json!({
+            "filename": name,
+            "summary": { "lines": { "count": count, "covered": covered, "percent": 0 } }
+        })
+    }
+
+    #[test]
+    fn uncovered_files_lists_only_wholly_uncovered_files() {
+        let json = summary_with_files(serde_json::json!([
+            line_summary("src/covered.rs", 10, 5),
+            line_summary("src/uncovered.rs", 4, 0),
+            line_summary("src/empty.rs", 0, 0),
+        ]));
+        assert_eq!(
+            uncovered_files(&json),
+            Ok(vec!["src/uncovered.rs".to_string()])
+        );
+    }
+
+    #[test]
+    fn uncovered_report_reads_the_file_without_modifying_it() {
+        let path =
+            std::env::temp_dir().join(format!("testkit-uncovered-{}.json", std::process::id()));
+        let json = summary_with_files(serde_json::json!([line_summary("src/a.rs", 2, 0)]));
+        std::fs::write(&path, &json).unwrap();
+        assert!(report_uncovered(&path).is_ok());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), json);
+        let _ = std::fs::remove_file(&path);
+        assert!(report_uncovered(&path).is_err());
     }
 }

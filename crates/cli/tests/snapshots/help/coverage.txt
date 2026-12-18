@@ -67,6 +67,9 @@ Options:
       --dry-run-json
           Print the invocation as one JSON document, then exit without running it
 
+      --uncovered <PATH>
+          List files with no covered lines from a saved JSON summary, then exit
+
   -h, --help
           Print help (see a summary with '-h')
 

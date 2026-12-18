@@ -77,6 +77,10 @@ pub struct CoverageArgs {
     /// Do not enable the package's default features
     #[arg(long)]
     no_default_features: bool,
+    /// Fail if any file's line coverage is below PCT percent (JSON format only)
+    #[arg(long, value_name = "PCT")]
+    #[arg(value_parser = validate_percentage)]
+    min_file_lines: Option<f64>,
     /// Arguments forwarded to the test binary after `--`.
     #[arg(last = true, num_args = 0.., allow_hyphen_values = true)]
     test_args: Vec<String>,
@@ -203,6 +207,14 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
                 path.display()
             ))
         })?;
+        if let Some(min) = args.min_file_lines {
+            check_file_floor(&json, min).map_err(|err| {
+                CliError(format!(
+                    "{} fails the per-file coverage floor: {err}",
+                    path.display()
+                ))
+            })?;
+        }
         out.note(format!(
             "wrote {}: line coverage {:.2}% ({}/{} lines)",
             path.display(),
@@ -315,6 +327,45 @@ pub fn validate_json_summary(json: &str) -> Result<MetricTotals, String> {
     Ok(lines)
 }
 
+/// Checks each instrumented file's line coverage against `min` percent, so a
+/// high aggregate cannot hide one uncovered file. A file at exactly `min`
+/// passes; a file with zero instrumented lines has nothing to cover and is
+/// skipped.
+pub fn check_file_floor(json: &str, min: f64) -> Result<(), String> {
+    let root: serde_json::Value =
+        serde_json::from_str(json).map_err(|err| format!("invalid JSON: {err}"))?;
+    let files = root
+        .pointer("/data/0/files")
+        .and_then(|v| v.as_array())
+        .ok_or("missing array field `data[0].files`")?;
+    for (index, file) in files.iter().enumerate() {
+        let lines = file
+            .pointer("/summary/lines")
+            .ok_or_else(|| format!("`data[0].files[{index}].summary.lines` is missing"))?;
+        let count = lines
+            .get("count")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("`data[0].files[{index}].summary.lines.count` is invalid"))?;
+        if count == 0 {
+            continue;
+        }
+        let percent = lines
+            .get("percent")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| format!("`data[0].files[{index}].summary.lines.percent` is invalid"))?;
+        if percent < min {
+            let name = file
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<unnamed>");
+            return Err(format!(
+                "{name} has {percent:.2}% line coverage, below the {min}% floor"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Parses and checks `data[0].totals.<metric>`.
 fn metric_totals(totals: &serde_json::Value, metric: &str) -> Result<MetricTotals, String> {
     let path = format!("data[0].totals.{metric}");
@@ -389,6 +440,11 @@ impl Invocation {
     ///   `NO_COLOR=1` for the tools cargo runs.
     /// - `--quiet`/`--verbose` → `--quiet`/`--verbose`.
     pub fn new(args: &CoverageArgs, out: Output) -> Result<Self, CliError> {
+        if args.min_file_lines.is_some() && !matches!(args.format, Format::Json) {
+            return Err(CliError(
+                "--min-file-lines only applies to --format json; add --format json".to_string(),
+            ));
+        }
         let mut cargo_args = vec!["llvm-cov".to_string(), "test".to_string()];
         if let Some(path) = &args.manifest_path {
             cargo_args.push("--manifest-path".into());
@@ -608,6 +664,7 @@ mod tests {
             tests: Vec::new(),
             features: Vec::new(),
             no_default_features: false,
+            min_file_lines: None,
             test_args: Vec::new(),
         }
     }
@@ -1016,5 +1073,44 @@ mod tests {
                 "--features"
             ]
         );
+    }
+
+    fn files_summary(files: serde_json::Value) -> String {
+        serde_json::json!({ "data": [{ "files": files }] }).to_string()
+    }
+
+    fn file_entry(name: &str, count: u64, percent: f64) -> serde_json::Value {
+        serde_json::json!({
+            "filename": name,
+            "summary": { "lines": { "count": count, "covered": 0, "percent": percent } }
+        })
+    }
+
+    #[test]
+    fn per_file_floor_names_the_file_below_the_threshold() {
+        let json = files_summary(serde_json::json!([
+            file_entry("src/a.rs", 100, 95.0),
+            file_entry("src/b.rs", 10, 10.0),
+        ]));
+        let err = check_file_floor(&json, 50.0).expect_err("b.rs is below the floor");
+        assert!(err.contains("src/b.rs"), "{err}");
+        assert!(!err.contains("src/a.rs"), "{err}");
+        assert!(check_file_floor(&json, 10.0).is_ok());
+    }
+
+    #[test]
+    fn per_file_floor_skips_files_without_instrumented_lines() {
+        let json = files_summary(serde_json::json!([file_entry("src/empty.rs", 0, 0.0)]));
+        assert!(check_file_floor(&json, 100.0).is_ok());
+    }
+
+    #[test]
+    fn min_file_lines_requires_the_json_format() {
+        let mut request = args(Format::Text, None, false);
+        request.min_file_lines = Some(50.0);
+        let err = Invocation::new(&request, normal()).expect_err("text has no per-file data");
+        assert!(err.0.contains("--format json"), "{err}");
+        request.format = Format::Json;
+        assert!(Invocation::new(&request, normal()).is_ok());
     }
 }

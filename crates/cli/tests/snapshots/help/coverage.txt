@@ -67,6 +67,9 @@ Options:
       --no-default-features
           Do not enable the package's default features
 
+      --min-file-lines <PCT>
+          Fail if any file's line coverage is below PCT percent (JSON format only)
+
   -h, --help
           Print help (see a summary with '-h')
 

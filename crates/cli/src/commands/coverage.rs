@@ -521,6 +521,29 @@ fn check_llvm_cov_version() -> Result<(), CliError> {
     validate_version(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// True when `path` is a regular file the current user may execute. On
+/// non-Unix platforms any regular file counts.
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// True when an executable named `opener` exists in a `PATH`-style list.
+fn opener_in_path(path: Option<&std::ffi::OsStr>, opener: &str) -> bool {
+    path.is_some_and(|path| {
+        std::env::split_paths(path).any(|directory| is_executable_file(&directory.join(opener)))
+    })
+}
+
 /// Check for the platform's browser opener before running coverage, so that
 /// a missing opener produces a concrete diagnostic instead of a cryptic
 /// non-zero exit status from cargo-llvm-cov. Does not contact the network.
@@ -532,10 +555,7 @@ fn ensure_opener_available() -> Result<(), CliError> {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let opener = "xdg-open";
 
-    let available = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).any(|directory| directory.join(opener).is_file()))
-        .unwrap_or(false);
-    if !available {
+    if !opener_in_path(std::env::var_os("PATH").as_deref(), opener) {
         return Err(CliError(format!(
             "--open needs {opener} in PATH on this platform; install the opener or omit --open and open target/llvm-cov/html/index.html manually"
         )));
@@ -937,5 +957,28 @@ mod tests {
             report_destination(&args(Format::Text, None, false), manifest),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_executable_opener_does_not_count_as_available() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("testkit-opener-{}", std::process::id()));
+        let plain = base.join("plain");
+        let exec = base.join("exec");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&exec).unwrap();
+        std::fs::write(plain.join("xdg-open"), "").unwrap();
+        std::fs::write(exec.join("xdg-open"), "").unwrap();
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(plain.join("xdg-open"), mode(0o644)).unwrap();
+        std::fs::set_permissions(exec.join("xdg-open"), mode(0o755)).unwrap();
+
+        let only_plain = std::env::join_paths([&plain]).unwrap();
+        assert!(!opener_in_path(Some(only_plain.as_os_str()), "xdg-open"));
+        let both = std::env::join_paths([&plain, &exec]).unwrap();
+        assert!(opener_in_path(Some(both.as_os_str()), "xdg-open"));
+        assert!(!opener_in_path(None, "xdg-open"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

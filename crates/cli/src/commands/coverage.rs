@@ -180,6 +180,10 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
         )));
     }
 
+    if forwards_stdout(&args) {
+        forward_stdout(&output.stdout);
+    }
+
     if matches!(args.format, Format::Json) {
         let path = args
             .output
@@ -207,6 +211,20 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
     }
 
     Ok(())
+}
+
+/// True when a successful run's captured stdout is the report itself: the
+/// plain text format with no `--output` file and no browser launch.
+fn forwards_stdout(args: &CoverageArgs) -> bool {
+    matches!(args.format, Format::Text) && args.output.is_none() && !args.open
+}
+
+/// Writes the captured report to stdout. Diagnostics stay on stderr.
+fn forward_stdout(stdout: &[u8]) {
+    use std::io::Write;
+    let mut handle = std::io::stdout().lock();
+    let _ = handle.write_all(stdout);
+    let _ = handle.flush();
 }
 
 /// Totals for one coverage metric (lines, functions or regions) from a
@@ -318,6 +336,17 @@ fn metric_totals(totals: &serde_json::Value, metric: &str) -> Result<MetricTotal
     })
 }
 
+/// Returns `path` as UTF-8, or an error naming `flag`, so a path that cannot
+/// be forwarded exactly is rejected instead of silently replaced.
+fn utf8_arg<'a>(path: &'a Path, flag: &str) -> Result<&'a str, CliError> {
+    path.to_str().ok_or_else(|| {
+        CliError(format!(
+            "{flag} path {} is not valid UTF-8; rename it or choose a UTF-8 path",
+            path.display()
+        ))
+    })
+}
+
 /// Everything `coverage` hands to the OS for a run: the program, its
 /// arguments, and the environment variables it sets. Built by
 /// [`Invocation::new`] without touching the filesystem or spawning
@@ -351,15 +380,21 @@ impl Invocation {
         let mut cargo_args = vec!["llvm-cov".to_string(), "test".to_string()];
         if let Some(path) = &args.manifest_path {
             cargo_args.push("--manifest-path".into());
-            cargo_args.push(path.to_string_lossy().into_owned());
+            cargo_args.push(utf8_arg(path, "--manifest-path")?.to_string());
         }
         let mut push = |arg: &str| cargo_args.push(arg.to_string());
 
-        match args.format {
+        // `--open` implies HTML, so pick destination flags for that format.
+        let format = if args.open && matches!(args.format, Format::Text) {
+            Format::Html
+        } else {
+            args.format
+        };
+        match format {
             Format::Text => {
                 if let Some(path) = &args.output {
                     push("--output-path");
-                    push(path.to_str().unwrap_or("coverage.txt"));
+                    push(utf8_arg(path, "--output")?);
                 }
             }
             Format::Lcov if args.open => {
@@ -372,39 +407,41 @@ impl Invocation {
             Format::Lcov => {
                 push("--lcov");
                 push("--output-path");
-                push(
+                push(utf8_arg(
                     args.output
                         .as_deref()
-                        .unwrap_or(std::path::Path::new("lcov.info"))
-                        .to_str()
-                        .unwrap_or("lcov.info"),
-                );
+                        .unwrap_or(std::path::Path::new("lcov.info")),
+                    "--output",
+                )?);
             }
             Format::Html => {
                 push("--html");
                 if let Some(path) = &args.output {
                     push("--output-dir");
-                    push(path.to_str().unwrap_or("target/llvm-cov/html"));
+                    push(utf8_arg(path, "--output")?);
                 }
+            }
+            Format::Json if args.open => {
+                return Err(CliError(
+                    "--open only applies to the HTML report; drop --open, or use \
+                     --format html instead of --format json"
+                        .to_string(),
+                ))
             }
             Format::Json => {
                 push("--json");
                 push("--summary-only");
                 push("--output-path");
-                push(
+                push(utf8_arg(
                     args.output
                         .as_deref()
-                        .unwrap_or(std::path::Path::new(JSON_OUTPUT_PATH))
-                        .to_str()
-                        .unwrap_or(JSON_OUTPUT_PATH),
-                );
+                        .unwrap_or(std::path::Path::new(JSON_OUTPUT_PATH)),
+                    "--output",
+                )?);
             }
         }
 
         if args.open {
-            if !matches!(args.format, Format::Html) {
-                push("--html");
-            }
             push("--open");
         }
 
@@ -906,5 +943,79 @@ mod tests {
             no_color.to_string(),
             "CARGO_TERM_COLOR=never NO_COLOR=1 cargo llvm-cov test --color never --quiet"
         );
+    }
+
+    #[test]
+    fn text_report_is_forwarded_only_without_a_file_or_browser() {
+        assert!(forwards_stdout(&args(Format::Text, None, false)));
+        assert!(!forwards_stdout(&args(Format::Text, None, true)));
+        let mut file_report = args(Format::Text, None, false);
+        file_report.output = Some("report.txt".into());
+        assert!(!forwards_stdout(&file_report));
+        for format in [Format::Lcov, Format::Html, Format::Json] {
+            assert!(!forwards_stdout(&args(format, None, false)));
+        }
+    }
+
+    #[test]
+    fn open_with_json_is_rejected_before_anything_runs() {
+        let err = Invocation::new(&args(Format::Json, None, true), normal())
+            .expect_err("--json and --html conflict in cargo-llvm-cov");
+        assert!(err.0.contains("--format json"), "{err}");
+        assert!(Invocation::new(&args(Format::Json, None, false), normal()).is_ok());
+        assert!(Invocation::new(&args(Format::Html, None, true), normal()).is_ok());
+    }
+
+    #[test]
+    fn implicit_and_explicit_html_open_use_the_same_directory_arguments() {
+        let mut implicit = args(Format::Text, None, true);
+        implicit.output = Some("report".into());
+        let mut explicit = args(Format::Html, None, true);
+        explicit.output = Some("report".into());
+        let implicit = cargo_args(&implicit, normal());
+        assert_eq!(implicit, cargo_args(&explicit, normal()));
+        assert!(implicit
+            .windows(2)
+            .any(|pair| pair == ["--output-dir", "report"]));
+        assert!(!implicit.iter().any(|arg| arg == "--output-path"));
+    }
+
+    #[test]
+    fn text_file_report_keeps_the_output_path_flag() {
+        let mut request = args(Format::Text, None, false);
+        request.output = Some("report.txt".into());
+        assert!(cargo_args(&request, normal())
+            .windows(2)
+            .any(|pair| pair == ["--output-path", "report.txt"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_are_rejected_instead_of_replaced() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = PathBuf::from(std::ffi::OsString::from_vec(vec![b'o', 0xff]));
+        for format in [Format::Text, Format::Lcov, Format::Html, Format::Json] {
+            let mut request = args(format, None, false);
+            request.output = Some(bad.clone());
+            let err = Invocation::new(&request, normal()).expect_err("non-UTF-8 output");
+            assert!(err.0.contains("not valid UTF-8"), "{err}");
+        }
+        let mut request = args(Format::Text, None, false);
+        request.manifest_path = Some(bad);
+        assert!(Invocation::new(&request, normal()).is_err());
+    }
+
+    #[test]
+    fn unicode_paths_with_spaces_pass_through_unchanged() {
+        let mut request = args(Format::Lcov, None, false);
+        request.output = Some("my reports/résumé lcov.info".into());
+        request.manifest_path = Some("my crate/Cargo.toml".into());
+        let cargo = cargo_args(&request, normal());
+        assert!(cargo
+            .windows(2)
+            .any(|pair| pair == ["--output-path", "my reports/résumé lcov.info"]));
+        assert!(cargo
+            .windows(2)
+            .any(|pair| pair == ["--manifest-path", "my crate/Cargo.toml"]));
     }
 }

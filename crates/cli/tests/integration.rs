@@ -319,6 +319,38 @@ fn limits_reports_an_actionable_error_for_an_unknown_function() {
 }
 
 #[test]
+fn limits_dry_run_json_outputs_structured_preview_without_measurements() {
+    let iso = isolated_dir("limits-dry-run-json").expect("isolated temp dir");
+    let wasm = build_isolated_vault_wasm(&iso);
+    let output = run_cli(&[
+        "limits",
+        "--contract",
+        wasm.to_str().unwrap(),
+        "--fn",
+        fixtures::LIMITS_FUNCTION,
+        "--ramp",
+        fixtures::LIMITS_RAMP_PARAMETER,
+        "--start",
+        "3",
+        "--dry-run",
+        "--json",
+    ]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}\nstdout: {stdout}");
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("dry-run --json should be valid JSON");
+    assert_eq!(parsed["dry_run"], true);
+    assert_eq!(parsed["function"], fixtures::LIMITS_FUNCTION);
+    assert_eq!(parsed["ramp"], fixtures::LIMITS_RAMP_PARAMETER);
+    assert_eq!(parsed["ramp_value"], 3);
+    assert!(parsed.get("instructions").is_none());
+    assert!(parsed.get("memory_bytes").is_none());
+    assert!(parsed.get("measurements").is_none());
+    assert!(parsed["arguments"].is_array());
+}
+
+#[test]
 fn isolated_temp_dir_is_created_used_and_cleaned_up() {
     let wasm_path;
     {
@@ -862,6 +894,50 @@ fn audit_filters_that_match_no_file_are_an_error() {
 }
 
 #[test]
+fn audit_rejects_a_non_rust_file_named_as_the_root() {
+    let iso = audit_tree("audit_non_rust_root");
+    let manifest = iso.path.join("Cargo.toml");
+    std::fs::write(&manifest, "[package]\nname = \"c\"\n").unwrap();
+    let output = run_cli(&["audit", manifest.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("Cargo.toml"), "{stderr}");
+    assert!(stderr.contains(".rs"), "{stderr}");
+}
+
+#[test]
+fn audit_treats_a_fully_pruned_tree_as_empty_input() {
+    let iso = isolated_dir("audit_fully_pruned").expect("temp dir");
+    let root = iso.path.to_str().unwrap().to_string();
+    std::fs::create_dir_all(iso.path.join("generated")).unwrap();
+    std::fs::write(iso.path.join("generated/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let output = run_cli(&["audit", root.as_str(), "--exclude", "generated"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("pruned by --exclude"), "{stderr}");
+
+    // A retained source file is audited and the excluded subtree is not read.
+    std::fs::create_dir_all(iso.path.join("src")).unwrap();
+    std::fs::write(iso.path.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let output = run_cli(&["audit", root.as_str(), "--exclude", "generated", "--json"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("\"finding_count\":0,"), "{stdout}");
+}
+
+#[test]
+fn audit_strict_json_reports_skipped_positions_before_exiting_invalid() {
+    let iso = audit_tree("audit_strict_json");
+    let (output, json) = audit_tree_json(&iso, &["--strict"]);
+    assert_eq!(output.status.code(), Some(2), "{json}");
+    assert!(
+        json.contains("\"skipped\":[{\"file\":\"src/broken.rs\",\"line\":1,\"column\":"),
+        "{json}"
+    );
+    assert!(json.contains("\"finding_count\":"), "{json}");
+}
+
+#[test]
 fn audit_filters_are_a_usage_error_with_stdin() {
     let output = run_cli_with_stdin(&["audit", "-", "--exclude", "target"], "fn ok() {}");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1013,4 +1089,64 @@ fn completions_exit_with_a_usage_error_when_the_shell_is_unsupported() {
 
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
+}
+
+// ---- #637: parsed and parse-failed file counts ----------------------------
+
+#[test]
+fn audit_json_counts_parsed_and_unparsed_files_without_excluded_ones() {
+    let iso = isolated_dir("audit_file_counts").expect("temp dir");
+    for (path, body) in [
+        ("src/a.rs", "pub fn a() {}\n"),
+        ("src/b.rs", "pub fn b() {}\n"),
+        ("src/broken.rs", "pub fn broken( {\n"),
+        ("skip/c.rs", "pub fn c() {}\n"),
+    ] {
+        let file = iso.path.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, body).unwrap();
+    }
+    let (output, json) = audit_tree_json(&iso, &["--exclude", "skip"]);
+    assert!(output.status.success(), "{json}");
+    assert!(
+        json.contains("\"parsed_file_count\":2,\"parse_failed_file_count\":1,"),
+        "{json}"
+    );
+
+    let output = run_cli_with_stdin(&["audit", "-", "--json"], "pub fn a() {}\n");
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        stdout.contains("\"parsed_file_count\":1,\"parse_failed_file_count\":0,"),
+        "{stdout}"
+    );
+}
+
+// ---- #635: preview the audited file set with --list-files -----------------
+
+#[test]
+fn audit_list_files_prints_matching_root_relative_rs_paths_without_findings() {
+    let iso = audit_tree("audit_list_files");
+    let root = iso.path.to_str().unwrap().to_string();
+    let output = run_cli(&[
+        "audit",
+        root.as_str(),
+        "--list-files",
+        "--exclude",
+        "vendor/**",
+    ]);
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(output.status.success(), "{stdout}");
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        vec!["src/broken.rs", "src/generated/bindings.rs", "src/lib.rs"]
+    );
+}
+
+#[test]
+fn audit_list_files_rejects_stdin_with_a_usage_error() {
+    let output = run_cli_with_stdin(&["audit", "-", "--list-files"], "pub fn a() {}\n");
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--list-files"), "{stderr}");
+    assert!(output.stdout.is_empty(), "{stderr}");
 }

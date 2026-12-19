@@ -6,8 +6,8 @@ use clap::{Args, ValueEnum};
 use proc_macro2::{LineColumn, Span};
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, BinOp, Block, Expr, FnArg, ImplItemFn, Item, ItemFn, ItemImpl, Local, Pat,
-    Signature, Type, Visibility,
+    Attribute, BinOp, Block, Expr, FnArg, ImplItemFn, Item, ItemFn, ItemImpl, ItemMod, Local,
+    Pat, Signature, Type, Visibility,
 };
 use walkdir::{self, WalkDir};
 
@@ -91,6 +91,11 @@ pub struct AuditArgs {
     /// source files and works in an empty directory
     #[arg(long = "list-rules", verbatim_doc_comment)]
     list_rules: bool,
+    /// List the .rs files the audit would read, one root-relative path
+    /// per line, then exit. Applies --include and --exclude. Reads no
+    /// source and reports no findings. Needs a directory PATH, not stdin
+    #[arg(long = "list-files", verbatim_doc_comment)]
+    list_files: bool,
 }
 
 /// The audit rules, by the ID each finding reports.
@@ -236,6 +241,12 @@ impl PathFilter {
                         .filter(|segment| !segment.is_empty() && *segment != ".")
                         .map(str::to_string)
                         .collect();
+                    if segments.is_empty() {
+                        return Err(format!(
+                            "{flag} {} normalizes to no path components; pass a glob such as `target` or `src/generated/**`",
+                            super::quote(glob)
+                        ));
+                    }
                     // No `/`: match the name at any depth.
                     if segments.len() == 1 && segments[0] != "**" {
                         segments.insert(0, "**".to_string());
@@ -294,21 +305,42 @@ fn match_segments(glob: &[String], path: &[&str]) -> bool {
 /// (its whole UTF-8 sequence), and `*` only stops at character boundaries,
 /// so a multibyte filename is never split. Other glob bytes are compared
 /// literally; globs are expected to be ASCII.
+///
+/// Iterative with a single backtrack point (the most recent `*`), so the work
+/// is bounded by `glob.len() * name.len()` however many stars the glob has.
+/// A recursive matcher re-explores the same suffixes for every star and is
+/// exponential on patterns like `*a*a*a*b` against a long run of `a`s (#632).
 fn match_segment(glob: &[u8], name: &[u8]) -> bool {
-    match glob.split_first() {
-        None => name.is_empty(),
-        Some((b'*', rest)) => (0..=name.len())
-            .filter(|&skip| name.get(skip).is_none_or(|&b| b & 0xC0 != 0x80))
-            .any(|skip| match_segment(rest, &name[skip..])),
-        Some((b'?', rest)) => match name.first() {
-            None => false,
-            Some(&first) => {
-                let len = utf8_char_len(first).min(name.len());
-                match_segment(rest, &name[len..])
+    let (mut g, mut n) = (0, 0);
+    // (glob index just after the last `*`, name index where that `*` began)
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        match glob.get(g) {
+            Some(b'*') => {
+                star = Some((g + 1, n));
+                g += 1;
             }
-        },
-        Some((c, rest)) => name.first() == Some(c) && match_segment(rest, &name[1..]),
+            Some(b'?') => {
+                n += utf8_char_len(name[n]).min(name.len() - n);
+                g += 1;
+            }
+            Some(&c) if c == name[n] => {
+                g += 1;
+                n += 1;
+            }
+            _ => match star {
+                // Let the last `*` absorb one more whole character and retry.
+                Some((resume, from)) => {
+                    let len = utf8_char_len(name[from]).min(name.len() - from);
+                    star = Some((resume, from + len));
+                    g = resume;
+                    n = from + len;
+                }
+                None => return false,
+            },
+        }
     }
+    glob[g..].iter().all(|&c| c == b'*')
 }
 
 /// Byte length of the UTF-8 sequence that starts with `first`. Continuation
@@ -436,6 +468,13 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
                 .to_string(),
         );
     }
+    if args.list_files && args.path == Path::new("-") {
+        usage_error(
+            "--list-files lists the files under a directory PATH; it cannot be used \
+             with stdin (`-`)"
+                .to_string(),
+        );
+    }
     let rules =
         selected_rules(&args.rules, &args.exclude_rules).unwrap_or_else(|msg| usage_error(msg));
     // Opt-in rules are outside Rule::ALL, so naming one makes the length
@@ -446,6 +485,8 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
         PathFilter::new(&args.include, &args.exclude).unwrap_or_else(|msg| usage_error(msg));
     let mut findings = Vec::new();
     let mut skipped = Vec::new();
+    // Inputs read, parsed or not; the JSON and text summaries split them.
+    let mut examined = 0usize;
 
     if args.path == Path::new("-") {
         if filter.is_active() {
@@ -461,6 +502,7 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
             .map_err(|err| CliError(format!("failed to read stdin: {err}")))?;
         let display = args.stdin_name.as_deref().unwrap_or("<stdin>");
         audit_source(&src, display, &rules, &mut findings, &mut skipped);
+        examined += 1;
     } else {
         // WalkDir yields a missing root as an Err entry, which the
         // filter_map below would drop, so a typo'd PATH would otherwise
@@ -472,16 +514,30 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
                 super::quote(args.path.display())
             ))
         })?;
+        // An explicitly named file must be Rust source: the directory walk
+        // would skip it and report a clean audit of zero files.
+        if args.path.is_file() && args.path.extension().is_none_or(|ext| ext != "rs") {
+            return Err(CliError(format!(
+                "{} is not a Rust source file; pass a .rs file, a directory to scan, or `-` for stdin",
+                super::quote(args.path.display())
+            )));
+        }
         let collection = collect_sources(&args.path, &filter)?;
         for (path, reason) in &collection.skipped {
             out.detail(format!("skipping {} ({reason})", path.display()));
         }
-        for (path, display) in &collection.files {
-            out.detail(format!("scanning {}", path.display()));
-            audit_file(path, display, &rules, &mut findings, &mut skipped)?;
-        }
         // A pattern typo would otherwise "pass" with no findings, like a
         // typo'd PATH, so filtering out every .rs file is an error.
+        let pruned = collection
+            .skipped
+            .iter()
+            .any(|(_, reason)| *reason == "--exclude");
+        if collection.files.is_empty() && pruned && collection.filtered_out == 0 {
+            return Err(CliError(format!(
+                "every directory under {} was pruned by --exclude, so no .rs file was left to audit; check the exclude patterns",
+                super::quote(args.path.display())
+            )));
+        }
         if collection.files.is_empty() && collection.filtered_out > 0 {
             return Err(CliError(format!(
                 "no .rs file under {} matches --include/--exclude ({} filtered out); \
@@ -489,6 +545,18 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
                 super::quote(args.path.display()),
                 collection.filtered_out
             )));
+        }
+        if args.list_files {
+            // Lists what the audit would read, without parsing any of it.
+            for (_, display) in &collection.files {
+                println!("{display}");
+            }
+            return Ok(AuditStatus::Pass);
+        }
+        for (path, display) in &collection.files {
+            out.detail(format!("scanning {}", path.display()));
+            audit_file(path, display, &rules, &mut findings, &mut skipped)?;
+            examined += 1;
         }
     }
 
@@ -506,6 +574,11 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
     // reported above and the run goes on. With --strict the run is invalid
     // input, because a clean result would hide a file nobody checked.
     if args.strict && !skipped.is_empty() {
+        if args.json {
+            // The document still lists each skipped file with its position;
+            // only the exit status makes the run invalid input.
+            println!("{}", render_json(&findings, &skipped, &rules));
+        }
         let files: Vec<&str> = skipped.iter().map(|skip| skip.file.as_str()).collect();
         return Err(CliError(format!(
             "{} file(s) failed to parse and were not audited (--strict): {}",
@@ -528,10 +601,14 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
         out.note(format!("audit: running only {}", ids.join(", ")));
     }
 
+    // Every input read was either parsed and audited, or recorded as skipped.
+    let parsed = examined - skipped.len();
     if args.json {
-        println!("{}", render_json(&findings, &skipped, &rules));
+        println!("{}", render_json(&findings, &skipped, parsed, &rules));
     } else if findings.is_empty() {
-        out.note(format!("audit: no findings.{skipped_note} {DISCLAIMER}"));
+        out.note(format!(
+            "audit: no findings in {parsed} parsed file(s).{skipped_note} {DISCLAIMER}"
+        ));
     } else {
         for finding in &findings {
             let column = finding.column.map(|c| format!(":{c}")).unwrap_or_default();
@@ -541,7 +618,7 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
             );
         }
         out.note(format!(
-            "\n{} finding(s).{skipped_note} {DISCLAIMER}",
+            "\n{} finding(s) in {parsed} parsed file(s).{skipped_note} {DISCLAIMER}",
             findings.len()
         ));
     }
@@ -631,13 +708,20 @@ fn collect_sources(root: &Path, filter: &PathFilter) -> Result<Collection, CliEr
 /// [`AUDIT_JSON_SCHEMA_VERSION`]:
 ///
 /// ```json
-/// {"schema_version":1,"disclaimer":"...","rules":["missing-require-auth","unchecked-i128-arithmetic","missing-ttl-bump"],"skipped":[{"file":"src/gen.rs","line":3,"column":5,"message":"..."}],"finding_count":1,"findings":[{"file":"src/lib.rs","line":7,"column":null,"severity":"warning","rule":"missing-require-auth","message":"..."}]}
+/// {"schema_version":1,"disclaimer":"...","rules":["missing-require-auth","unchecked-i128-arithmetic","missing-ttl-bump"],"skipped":[{"file":"src/gen.rs","line":3,"column":5,"message":"..."}],"parsed_file_count":1,"parse_failed_file_count":1,"finding_count":1,"findings":[{"file":"src/lib.rs","line":7,"column":null,"severity":"warning","rule":"missing-require-auth","message":"..."}]}
 /// ```
 ///
 /// `rules` lists the rules that ran (see `--rule`/`--exclude-rule`) and
-/// `skipped` the files that could not be parsed (#144); both were added
-/// without a version bump because new fields are not breaking.
-fn render_json(findings: &[Finding], skipped: &[Skipped], rules: &[Rule]) -> String {
+/// `skipped` the files that could not be parsed (#144); `parsed_file_count`
+/// and `parse_failed_file_count` count the files read, by outcome (#637).
+/// All were added without a version bump because new fields are not
+/// breaking.
+fn render_json(
+    findings: &[Finding],
+    skipped: &[Skipped],
+    parsed_files: usize,
+    rules: &[Rule],
+) -> String {
     let items: Vec<String> = findings
         .iter()
         .map(|finding| {
@@ -666,10 +750,11 @@ fn render_json(findings: &[Finding], skipped: &[Skipped], rules: &[Rule]) -> Str
         })
         .collect();
     format!(
-        "{{\"schema_version\":{AUDIT_JSON_SCHEMA_VERSION},\"disclaimer\":{},\"rules\":[{}],\"skipped\":[{}],\"finding_count\":{},\"findings\":[{}]}}",
+        "{{\"schema_version\":{AUDIT_JSON_SCHEMA_VERSION},\"disclaimer\":{},\"rules\":[{}],\"skipped\":[{}],\"parsed_file_count\":{parsed_files},\"parse_failed_file_count\":{},\"finding_count\":{},\"findings\":[{}]}}",
         json_string(DISCLAIMER),
         rule_ids.join(","),
         skipped_items.join(","),
+        skipped.len(),
         findings.len(),
         items.join(",")
     )
@@ -825,19 +910,44 @@ fn collect_file_items<'a>(
                     }
                 }
             }
-            Item::Use(u) => {
-                collect_use_tree(&u.tree, false, address_aliases, i128_aliases);
-            }
             _ => {}
         }
     }
+    collect_scope_aliases(&file.items, address_aliases, i128_aliases);
+}
 
+/// Adds the `use` renames and type aliases declared directly in one scope (the
+/// file, or an inline module) to the alias sets that scope inherits (#634).
+///
+/// A type alias declared in the scope replaces an inherited alias of the same
+/// name, so `type Balance = u32;` in a module stops `Balance` from counting as
+/// `i128` there.
+fn collect_scope_aliases(
+    items: &[Item],
+    address_aliases: &mut HashSet<String>,
+    i128_aliases: &mut HashSet<String>,
+) {
+    for item in items {
+        if let Item::Type(t) = item {
+            let name = t.ident.to_string();
+            address_aliases.remove(&name);
+            i128_aliases.remove(&name);
+        }
+    }
+    for item in items {
+        if let Item::Use(u) = item {
+            collect_use_tree(&u.tree, false, address_aliases, i128_aliases);
+        }
+    }
+
+    // Resolve to a fixed point, whatever the declaration order (#633). Each
+    // pass only adds names to the sets, and there are finitely many type
+    // items, so this terminates; a cycle with no concrete base never gets
+    // classified.
     let mut changed = true;
-    let mut passes = 0;
-    while changed && passes < 10 {
+    while changed {
         changed = false;
-        passes += 1;
-        for item in &file.items {
+        for item in items {
             if let Item::Type(t) = item {
                 let name = t.ident.to_string();
                 if type_is_address(&t.ty, address_aliases) {
@@ -982,6 +1092,30 @@ impl<'ast> Visit<'ast> for FunctionVisitor<'_> {
         self.audit_legacy_event_publish(&node.block);
         // Continues into nested items, which are audited as their own functions
         visit::visit_item_fn(self, node);
+    }
+
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        let Some((_, items)) = &node.content else {
+            return visit::visit_item_mod(self, node);
+        };
+        // An inline module sees the aliases of its parent scope plus the ones
+        // it declares itself. The sets are local to the module, so a sibling
+        // module never inherits them and the parent's sets are left as they
+        // were when the module is left (#634).
+        let mut address_aliases = self.address_aliases.clone();
+        let mut i128_aliases = self.i128_aliases.clone();
+        collect_scope_aliases(items, &mut address_aliases, &mut i128_aliases);
+        let mut module = FunctionVisitor {
+            path: self.path.clone(),
+            rules: self.rules,
+            findings: &mut *self.findings,
+            contract_impl: None,
+            contract_impl_suppressed: false,
+            helpers: self.helpers,
+            address_aliases: &address_aliases,
+            i128_aliases: &i128_aliases,
+        };
+        visit::visit_item_mod(&mut module, node);
     }
 
     fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
@@ -2031,7 +2165,7 @@ mod tests {
             severity: "warning",
             message: "fn pay takes Address parameter(s) [\"from\"]".to_string(),
         }];
-        let json = render_json(&findings, &[], &Rule::ALL);
+        let json = render_json(&findings, &[], 0, &Rule::ALL);
         assert!(json.starts_with("{\"schema_version\":1,"), "{json}");
         assert!(json.contains("\"finding_count\":1"), "{json}");
         assert!(json.contains("\"line\":7"), "{json}");
@@ -2041,7 +2175,7 @@ mod tests {
 
     #[test]
     fn json_document_for_no_findings_is_an_empty_list() {
-        let json = render_json(&[], &[], &Rule::ALL);
+        let json = render_json(&[], &[], 0, &Rule::ALL);
         assert!(
             json.ends_with(",\"finding_count\":0,\"findings\":[]}"),
             "{json}"
@@ -2118,6 +2252,22 @@ mod tests {
         assert!(skipped.is_empty(), "{skipped:?}");
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].file, "lib-\u{fffd}.rs");
+    }
+
+    #[test]
+    fn globs_that_normalize_to_no_path_components_are_rejected() {
+        for glob in [".", "./", "./.", "/.", "././"] {
+            let err = PathFilter::new(&[], &[glob.to_string()])
+                .err()
+                .unwrap_or_else(|| panic!("{glob:?} should be rejected"));
+            assert!(err.contains("--exclude"), "{err}");
+            assert!(err.contains("normalizes to no path components"), "{err}");
+        }
+        let err = PathFilter::new(&[".".to_string()], &[])
+            .err()
+            .expect("dot include is rejected");
+        assert!(err.contains("--include"), "{err}");
+        assert!(PathFilter::new(&["./src/**".to_string()], &["target".to_string()]).is_ok());
     }
 
     #[test]
@@ -2372,6 +2522,54 @@ pub fn outer(env: Env, owner: Address) {
     }
 
     #[test]
+    fn inline_module_aliases_stay_scoped_to_their_declaring_module() {
+        let src = "\
+mod wide {
+    type Balance = i128;
+    pub fn grow(a: Balance, b: Balance) -> Balance {
+        a + b
+    }
+}
+mod narrow {
+    type Balance = u32;
+    pub fn grow(a: Balance, b: Balance) -> Balance {
+        a + b
+    }
+}
+";
+        assert_eq!(
+            rules_of(src, &[Rule::UncheckedI128Arithmetic]),
+            vec![("unchecked-i128-arithmetic", 4)]
+        );
+    }
+
+    #[test]
+    fn parent_alias_is_restored_after_an_inline_module_that_shadows_it() {
+        let src = "\
+type Balance = i128;
+mod inner {
+    type Balance = u32;
+}
+pub fn grow(a: Balance, b: Balance) -> Balance {
+    a + b
+}
+";
+        assert_eq!(
+            rules_of(src, &[Rule::UncheckedI128Arithmetic]),
+            vec![("unchecked-i128-arithmetic", 6)]
+        );
+    }
+
+    #[test]
+    fn json_reports_parsed_and_parse_failed_file_counts() {
+        let json = render_json(&[], &[], 2, &Rule::ALL);
+        assert!(
+            json.contains("\"parsed_file_count\":2,\"parse_failed_file_count\":0,\"finding_count\":0,"),
+            "{json}"
+        );
+    }
+
+    #[test]
     fn only_selected_rules_run() {
         let src = "#[contractimpl]\nimpl C {\npub fn f(env: Env, who: Address, a: i128) -> i128 {\n    let v = env.storage().persistent().get(&k);\n    a + 1i128\n}\n}\n";
         assert_eq!(rules_of(src, &Rule::ALL).len(), 3);
@@ -2424,7 +2622,7 @@ pub fn outer(env: Env, owner: Address) {
 
     #[test]
     fn json_lists_the_rules_that_ran() {
-        let json = render_json(&[], &[], &[Rule::MissingTtlBump]);
+        let json = render_json(&[], &[], 0, &[Rule::MissingTtlBump]);
         assert!(json.contains("\"rules\":[\"missing-ttl-bump\"],"), "{json}");
     }
 
@@ -2664,7 +2862,7 @@ impl Vault {
             column: 12,
             message: "expected `)`".to_string(),
         }];
-        let json = render_json(&[], &skipped, &Rule::ALL);
+        let json = render_json(&[], &skipped, 0, &Rule::ALL);
         assert!(
             json.contains(
                 "\"skipped\":[{\"file\":\"src/gen.rs\",\"line\":3,\"column\":12,\"message\":\"expected `)`\"}],\"finding_count\":0"
@@ -3368,7 +3566,7 @@ impl Contract {
             severity: "warning",
             message: message.to_string(),
         }];
-        let value = parse_json(&render_json(&findings, &[], &Rule::ALL));
+        let value = parse_json(&render_json(&findings, &[], 0, &Rule::ALL));
         let finding = &value["findings"][0];
         assert_eq!(finding["file"].as_str(), Some(file));
         assert_eq!(finding["message"].as_str(), Some(message));
@@ -3386,7 +3584,7 @@ impl Contract {
             column: 9,
             message: message.to_string(),
         }];
-        let value = parse_json(&render_json(&[], &skipped, &Rule::ALL));
+        let value = parse_json(&render_json(&[], &skipped, 0, &Rule::ALL));
         let record = &value["skipped"][0];
         assert_eq!(record["file"].as_str(), Some(file));
         assert_eq!(record["message"].as_str(), Some(message));
@@ -3414,6 +3612,7 @@ impl Contract {
         let value = parse_json(&render_json(
             &findings,
             &skipped,
+            0,
             &[Rule::MissingTtlBump, Rule::MissingRequireAuth],
         ));
         assert_eq!(value["findings"].as_array().map(Vec::len), Some(2));
@@ -3442,7 +3641,7 @@ impl Contract {
                 message: "m".to_string(),
             },
         ];
-        let value = parse_json(&render_json(&findings, &[], &Rule::ALL));
+        let value = parse_json(&render_json(&findings, &[], 0, &Rule::ALL));
         assert_eq!(value["schema_version"].as_u64(), Some(1));
         assert_eq!(value["findings"][0]["line"].as_u64(), Some(12));
         assert_eq!(value["findings"][0]["column"].as_u64(), Some(30));
@@ -3462,11 +3661,99 @@ impl Contract {
 
     #[test]
     fn json_empty_collections_are_empty_arrays() {
-        let value = parse_json(&render_json(&[], &[], &[]));
+        let value = parse_json(&render_json(&[], &[], 0, &[]));
         assert_eq!(value["findings"].as_array().map(Vec::len), Some(0));
         assert_eq!(value["skipped"].as_array().map(Vec::len), Some(0));
         assert_eq!(value["rules"].as_array().map(Vec::len), Some(0));
         assert_eq!(value["finding_count"].as_u64(), Some(0));
         assert_eq!(value["disclaimer"].as_str(), Some(DISCLAIMER));
+    }
+
+    fn match_segment_reference(glob: &[u8], name: &[u8]) -> bool {
+        match glob.split_first() {
+            None => name.is_empty(),
+            Some((b'*', rest)) => (0..=name.len())
+                .filter(|&skip| name.get(skip).is_none_or(|&b| b & 0xC0 != 0x80))
+                .any(|skip| match_segment_reference(rest, &name[skip..])),
+            Some((b'?', rest)) => match name.first() {
+                None => false,
+                Some(&first) => {
+                    let len = utf8_char_len(first).min(name.len());
+                    match_segment_reference(rest, &name[len..])
+                }
+            },
+            Some((c, rest)) => name.first() == Some(c) && match_segment_reference(rest, &name[1..]),
+        }
+    }
+
+    fn all_strings(alphabet: &[&str], max_len: usize) -> Vec<String> {
+        let mut out = vec![String::new()];
+        let mut frontier = vec![String::new()];
+        for _ in 0..max_len {
+            let next: Vec<String> = frontier
+                .iter()
+                .flat_map(|s| alphabet.iter().map(move |a| format!("{s}{a}")))
+                .collect();
+            out.extend(next.iter().cloned());
+            frontier = next;
+        }
+        out
+    }
+
+    #[test]
+    fn segment_matcher_agrees_with_the_reference_on_all_short_inputs() {
+        let globs = all_strings(&["a", "*", "?"], 4);
+        let names = all_strings(&["a", "b", "é"], 4);
+        for glob in &globs {
+            for name in &names {
+                assert_eq!(
+                    match_segment(glob.as_bytes(), name.as_bytes()),
+                    match_segment_reference(glob.as_bytes(), name.as_bytes()),
+                    "glob {glob:?} against name {name:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn segment_matcher_handles_a_long_repeated_star_mismatch() {
+        // With forty stars and a final `b` that never appears, the recursive
+        // reference would try every split of the 2000-byte name. The
+        // single-pass matcher does a bounded amount of work and returns.
+        let name = "a".repeat(2000);
+        let mismatch = format!("{}b", "*a".repeat(40));
+        assert!(!match_segment(mismatch.as_bytes(), name.as_bytes()));
+        let match_all = "*a".repeat(40);
+        assert!(match_segment(match_all.as_bytes(), name.as_bytes()));
+    }
+
+    fn collect_aliases(src: &str) -> (HashSet<String>, HashSet<String>) {
+        let file = syn::parse_file(src).expect("test source parses");
+        let mut helpers = HashMap::new();
+        let mut address_aliases = HashSet::new();
+        let mut i128_aliases = HashSet::new();
+        collect_file_items(&file, &mut helpers, &mut address_aliases, &mut i128_aliases);
+        (address_aliases, i128_aliases)
+    }
+
+    #[test]
+    fn long_alias_chain_is_recognised_in_either_source_order() {
+        let mut lines = vec!["type L0 = i128;\n".to_string()];
+        lines.extend((1..=12).map(|i| format!("type L{i} = L{};\n", i - 1)));
+        let forward: String = lines.concat();
+        let reverse: String = lines.iter().rev().cloned().collect();
+        for src in [forward, reverse] {
+            let (_, i128_aliases) = collect_aliases(&src);
+            for i in 0..=12 {
+                assert!(i128_aliases.contains(&format!("L{i}")), "L{i} missing in:\n{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn alias_cycle_without_a_concrete_base_is_not_classified() {
+        let (address_aliases, i128_aliases) = collect_aliases("type A = B;\ntype B = A;\n");
+        assert!(address_aliases.is_empty());
+        assert!(i128_aliases.is_empty());
     }
 }

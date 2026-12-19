@@ -227,6 +227,18 @@ impl Vault {
         recipients.len()
     }
 
+    /// Counts how many of `recipients` already have a payout record. A
+    /// read-only counterpart to `batch_payout` for `soroban-testkit limits`.
+    pub fn count_paid(env: Env, recipients: Vec<Address>) -> u32 {
+        let mut paid = 0u32;
+        for recipient in recipients.iter() {
+            if env.storage().persistent().has(&recipient) {
+                paid += 1;
+            }
+        }
+        paid
+    }
+
     /// Deliberately buggy restoration path: attempts to read the persistent
     /// record without first checking whether it still exists. When called after
     /// the record has expired and been archived, the unconditional `unwrap`

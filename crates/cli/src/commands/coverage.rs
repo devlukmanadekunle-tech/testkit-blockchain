@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
 
 use clap::{Args, ValueEnum};
 
@@ -80,6 +80,16 @@ pub struct CoverageArgs {
     /// List files with no covered lines from a saved JSON summary, then exit
     #[arg(long, value_name = "PATH")]
     uncovered: Option<PathBuf>,
+    /// Cargo features to enable; repeat to select multiple features
+    #[arg(long = "features", value_name = "FEATURES")]
+    features: Vec<String>,
+    /// Do not enable the package's default features
+    #[arg(long)]
+    no_default_features: bool,
+    /// Fail if any file's line coverage is below PCT percent (JSON format only)
+    #[arg(long, value_name = "PCT")]
+    #[arg(value_parser = validate_percentage)]
+    min_file_lines: Option<f64>,
     /// Arguments forwarded to the test binary after `--`.
     #[arg(last = true, num_args = 0.., allow_hyphen_values = true)]
     test_args: Vec<String>,
@@ -122,6 +132,46 @@ fn validate_manifest(path: &Path) -> Result<PathBuf, CliError> {
 
 /// The report destination as the child sees it: a relative path is resolved
 /// against the manifest's directory, since the child runs there.
+/// Where `--format html` writes when `--output` is not given.
+const DEFAULT_HTML_DIR: &str = "target/llvm-cov/html";
+
+ fix/issues-581-588-592-593
+/// True when the run produces an HTML report (`--open` implies HTML).
+fn wants_html(args: &CoverageArgs) -> bool {
+    matches!(args.format, Format::Html) || (args.open && matches!(args.format, Format::Text))
+}
+
+
+ main
+/// The HTML report's entry page for the effective destination, relative to
+/// the manifest's directory when `--manifest-path` moves the child there.
+fn html_index_path(args: &CoverageArgs, manifest: Option<&Path>) -> PathBuf {
+    let dir = args
+        .output
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_HTML_DIR));
+    let dir = match manifest.and_then(Path::parent) {
+        Some(root) if dir.is_relative() => root.join(dir),
+        _ => dir,
+    };
+    dir.join("index.html")
+}
+
+ fix/issues-581-588-592-593
+/// A successful HTML run must leave a browsable entry page behind.
+fn check_html_index(index: &Path) -> Result<(), CliError> {
+    if index.is_file() {
+        return Ok(());
+    }
+    Err(CliError(format!(
+        "cargo llvm-cov succeeded but the HTML report is incomplete: {} was not created",
+        index.display()
+    )))
+}
+
+/// The report destination as the child sees it: a relative path is resolved
+/// against the manifest's directory, since the child runs there. Preflight,
+/// validation and the final message all use this one location.
 fn report_destination(args: &CoverageArgs, manifest: Option<&Path>) -> Option<PathBuf> {
     let path = report_path(args)?;
     Some(match manifest.and_then(Path::parent) {
@@ -158,6 +208,7 @@ fn preview_working_dir(args: &CoverageArgs) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+ main
 fn report_path(args: &CoverageArgs) -> Option<PathBuf> {
     args.output.clone().or_else(|| match args.format {
         Format::Lcov => Some("lcov.info".into()),
@@ -192,16 +243,7 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
         .as_deref()
         .map(validate_manifest)
         .transpose()?;
-    if let Some(path) = report_path(&args) {
-        let root = manifest
-            .as_deref()
-            .and_then(Path::parent)
-            .unwrap_or(Path::new("."));
-        let destination = if path.is_absolute() {
-            path
-        } else {
-            root.join(path)
-        };
+    if let Some(destination) = report_destination(&args, manifest.as_deref()) {
         if destination.exists() {
             return Err(CliError(format!(
                 "coverage output already exists at {}; remove it or select a different --output path",
@@ -210,31 +252,47 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
         }
     }
     check_llvm_cov_version(args.offline)?;
+ fix/issues-581-588-592-593
+    // The version preflight and the run itself share one working directory.
+    let workdir: Option<&Path> = manifest
+        .as_deref()
+        .map(|manifest| manifest.parent().unwrap_or(Path::new(".")));
+    check_llvm_cov_version(workdir)?;
+
+    let invocation = match manifest.as_deref() {
+        Some(manifest) => with_resolved_manifest(invocation, manifest),
+        None => invocation,
+    };
+    check_llvm_cov_version()?;
+    let index = html_index_path(&args, manifest.as_deref());
+ main
     if args.open {
-        ensure_opener_available()?;
+        ensure_opener_available(&index)?;
     }
     out.detail(format!("running: {invocation}"));
     let mut command = invocation.command();
-    if let Some(manifest) = manifest.as_deref() {
-        command.current_dir(manifest.parent().unwrap_or(Path::new(".")));
+    if let Some(dir) = workdir {
+        command.current_dir(dir);
     }
-    let output = command.output().map_err(|err| {
+    let (status, stderr) = run_bounded(command).map_err(|err| {
         CliError(format!(
             "failed to run `cargo llvm-cov` ({err}); is cargo-llvm-cov installed? \
              try `cargo install cargo-llvm-cov`"
         ))
     })?;
 
-    if !output.status.success() {
+    if !status.success() {
+        let detail = stderr.render();
         if args.open {
             return Err(CliError(format!(
-                "coverage run or HTML browser launch failed (cargo llvm-cov exited with {:?}); try without --open, then open target/llvm-cov/html/index.html manually; check your browser configuration",
-                output.status.code(),
+                "coverage run or HTML browser launch failed (cargo llvm-cov exited with {:?}); try without --open, then open {} manually; check your browser configuration{detail}",
+                status.code(),
+                index.display(),
             )));
         }
         return Err(CliError(format!(
-            "coverage run failed (cargo llvm-cov exited with {:?})",
-            output.status.code(),
+            "coverage run failed (cargo llvm-cov exited with {:?}){detail}",
+            status.code(),
         )));
     }
 
@@ -242,14 +300,19 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
         if let Some(path) = report_destination(&args, manifest.as_deref()) {
             check_lcov_artifact(&path)?;
         }
+ fix/issues-581-588-592-593
+    if wants_html(&args) {
+        check_html_index(&html_index_path(&args, manifest.as_deref()))?;
+
+    if forwards_stdout(&args) {
+        forward_stdout(&output.stdout);
+ main
     }
 
     if matches!(args.format, Format::Json) {
-        let path = args
-            .output
-            .as_deref()
-            .unwrap_or(std::path::Path::new(JSON_OUTPUT_PATH));
-        let json = std::fs::read_to_string(path).map_err(|err| {
+        let path = report_destination(&args, manifest.as_deref())
+            .unwrap_or_else(|| PathBuf::from(JSON_OUTPUT_PATH));
+        let json = std::fs::read_to_string(&path).map_err(|err| {
             CliError(format!(
                 "cargo llvm-cov succeeded but {} could not be read: {err}",
                 path.display()
@@ -261,6 +324,14 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
                 path.display()
             ))
         })?;
+        if let Some(min) = args.min_file_lines {
+            check_file_floor(&json, min).map_err(|err| {
+                CliError(format!(
+                    "{} fails the per-file coverage floor: {err}",
+                    path.display()
+                ))
+            })?;
+        }
         out.note(format!(
             "wrote {}: line coverage {:.2}% ({}/{} lines)",
             path.display(),
@@ -272,6 +343,115 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
 
     Ok(())
 }
+
+ fix/issues-589-590-596-597
+/// Largest allowed gap, in percentage points, between a reported `percent`
+/// and the value recomputed from `covered` and `count`.
+const PERCENT_TOLERANCE: f64 = 0.01;
+
+ fix/issues-580-586-587-594
+/// Longest tail of the child's stderr kept for failure diagnostics.
+const RETAINED_OUTPUT_BYTES: usize = 8 * 1024;
+
+/// What survives of a child's stderr: its last [`RETAINED_OUTPUT_BYTES`].
+struct StderrTail {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl StderrTail {
+    /// Text to append to a failure message; empty when the child was silent.
+    fn render(&self) -> String {
+        let text = String::from_utf8_lossy(&self.bytes);
+        let text = text.trim();
+        if text.is_empty() {
+            return String::new();
+        }
+        let note = if self.truncated {
+            format!(" (truncated to the last {RETAINED_OUTPUT_BYTES} bytes)")
+        } else {
+            String::new()
+        };
+        format!("\n--- cargo llvm-cov stderr{note} ---\n{text}")
+    }
+}
+
+/// Reads `reader` to the end, keeping only the last `limit` bytes. The flag
+/// reports whether earlier bytes were dropped.
+fn drain_tail<R: std::io::Read>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                kept.extend_from_slice(&chunk[..n]);
+                if kept.len() > limit {
+                    let excess = kept.len() - limit;
+                    kept.drain(..excess);
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (kept, truncated)
+}
+
+/// Runs `command` to completion without buffering its output in full: stdout
+/// is discarded as it arrives and only the tail of stderr is retained. Both
+/// pipes are drained concurrently so a chatty child never blocks on a full
+/// pipe.
+fn run_bounded(mut command: Command) -> std::io::Result<(ExitStatus, StderrTail)> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        if let Some(mut pipe) = stdout {
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        }
+    });
+    let stderr_thread = std::thread::spawn(move || match stderr {
+        Some(pipe) => drain_tail(pipe, RETAINED_OUTPUT_BYTES),
+        None => (Vec::new(), false),
+    });
+    let status = child.wait()?;
+    let _ = stdout_thread.join();
+    let (bytes, truncated) = stderr_thread.join().unwrap_or_default();
+    Ok((status, StderrTail { bytes, truncated }))
+}
+
+/// Replaces the forwarded `--manifest-path` value with the resolved manifest.
+/// The child runs inside the manifest's directory, where the path the user
+/// typed relative to the caller would point at the wrong place.
+fn with_resolved_manifest(mut invocation: Invocation, manifest: &Path) -> Invocation {
+    if let Some(position) = invocation.args.iter().position(|a| a == "--manifest-path") {
+        if let Some(value) = invocation.args.get_mut(position + 1) {
+            *value = manifest.to_string_lossy().into_owned();
+        }
+    }
+    invocation
+
+/// True when a successful run's captured stdout is the report itself: the
+/// plain text format with no `--output` file and no browser launch.
+fn forwards_stdout(args: &CoverageArgs) -> bool {
+    matches!(args.format, Format::Text) && args.output.is_none() && !args.open
+}
+
+/// Writes the captured report to stdout. Diagnostics stay on stderr.
+fn forward_stdout(stdout: &[u8]) {
+    use std::io::Write;
+    let mut handle = std::io::stdout().lock();
+    let _ = handle.write_all(stdout);
+    let _ = handle.flush();
+ main
+}
+ main
 
 /// Totals for one coverage metric (lines, functions or regions) from a
 /// coverage JSON summary.
@@ -326,10 +506,29 @@ pub fn validate_json_summary(json: &str) -> Result<MetricTotals, String> {
         .get("version")
         .and_then(|v| v.as_str())
         .ok_or("missing string field `version`")?;
-    if version.split('.').next() != Some("2") {
-        return Err(format!(
-            "unsupported export `version` {version:?}, expected 2.x"
-        ));
+    // The documented shape is `<major>.<minor>.<patch>`, all numeric.
+    let parts: Option<Vec<u64>> = version
+        .split('.')
+        .map(|part| {
+            if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
+                part.parse().ok()
+            } else {
+                None
+            }
+        })
+        .collect();
+    match parts.as_deref() {
+        Some([2, _, _]) => {}
+        Some([_, _, _]) => {
+            return Err(format!(
+                "unsupported export `version` {version:?}, expected 2.x"
+            ));
+        }
+        _ => {
+            return Err(format!(
+                "malformed export `version` {version:?}, expected numeric 2.<minor>.<patch>"
+            ));
+        }
     }
 
     let entry = root
@@ -375,6 +574,11 @@ fn report_uncovered(path: &Path) -> Result<(), CliError> {
 /// Files with zero instrumented lines are not reported.
 pub fn uncovered_files(json: &str) -> Result<Vec<String>, String> {
     validate_json_summary(json)?;
+/// Checks each instrumented file's line coverage against `min` percent, so a
+/// high aggregate cannot hide one uncovered file. A file at exactly `min`
+/// passes; a file with zero instrumented lines has nothing to cover and is
+/// skipped.
+pub fn check_file_floor(json: &str, min: f64) -> Result<(), String> {
     let root: serde_json::Value =
         serde_json::from_str(json).map_err(|err| format!("invalid JSON: {err}"))?;
     let files = root
@@ -401,6 +605,32 @@ pub fn uncovered_files(json: &str) -> Result<Vec<String>, String> {
         }
     }
     Ok(uncovered)
+    for (index, file) in files.iter().enumerate() {
+        let lines = file
+            .pointer("/summary/lines")
+            .ok_or_else(|| format!("`data[0].files[{index}].summary.lines` is missing"))?;
+        let count = lines
+            .get("count")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("`data[0].files[{index}].summary.lines.count` is invalid"))?;
+        if count == 0 {
+            continue;
+        }
+        let percent = lines
+            .get("percent")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| format!("`data[0].files[{index}].summary.lines.percent` is invalid"))?;
+        if percent < min {
+            let name = file
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<unnamed>");
+            return Err(format!(
+                "{name} has {percent:.2}% line coverage, below the {min}% floor"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Parses and checks `data[0].totals.<metric>`.
@@ -428,10 +658,33 @@ fn metric_totals(totals: &serde_json::Value, metric: &str) -> Result<MetricTotal
     if !(0.0..=100.0).contains(&percent) {
         return Err(format!("`{path}.percent` ({percent}) is outside 0..=100"));
     }
+    // An empty metric reports 0 percent. Otherwise the figure must match
+    // `covered / count` within PERCENT_TOLERANCE (reports round their output).
+    let expected = if count == 0 {
+        0.0
+    } else {
+        covered as f64 * 100.0 / count as f64
+    };
+    if (percent - expected).abs() > PERCENT_TOLERANCE {
+        return Err(format!(
+            "`{path}.percent` ({percent}) contradicts `{path}.covered`/`{path}.count` ({covered}/{count}), expected about {expected:.2}"
+        ));
+    }
     Ok(MetricTotals {
         count,
         covered,
         percent,
+    })
+}
+
+/// Returns `path` as UTF-8, or an error naming `flag`, so a path that cannot
+/// be forwarded exactly is rejected instead of silently replaced.
+fn utf8_arg<'a>(path: &'a Path, flag: &str) -> Result<&'a str, CliError> {
+    path.to_str().ok_or_else(|| {
+        CliError(format!(
+            "{flag} path {} is not valid UTF-8; rename it or choose a UTF-8 path",
+            path.display()
+        ))
     })
 }
 
@@ -465,18 +718,29 @@ impl Invocation {
     ///   `NO_COLOR=1` for the tools cargo runs.
     /// - `--quiet`/`--verbose` → `--quiet`/`--verbose`.
     pub fn new(args: &CoverageArgs, out: Output) -> Result<Self, CliError> {
+        if args.min_file_lines.is_some() && !matches!(args.format, Format::Json) {
+            return Err(CliError(
+                "--min-file-lines only applies to --format json; add --format json".to_string(),
+            ));
+        }
         let mut cargo_args = vec!["llvm-cov".to_string(), "test".to_string()];
         if let Some(path) = &args.manifest_path {
             cargo_args.push("--manifest-path".into());
-            cargo_args.push(path.to_string_lossy().into_owned());
+            cargo_args.push(utf8_arg(path, "--manifest-path")?.to_string());
         }
         let mut push = |arg: &str| cargo_args.push(arg.to_string());
 
-        match args.format {
+        // `--open` implies HTML, so pick destination flags for that format.
+        let format = if args.open && matches!(args.format, Format::Text) {
+            Format::Html
+        } else {
+            args.format
+        };
+        match format {
             Format::Text => {
                 if let Some(path) = &args.output {
                     push("--output-path");
-                    push(path.to_str().unwrap_or("coverage.txt"));
+                    push(utf8_arg(path, "--output")?);
                 }
             }
             Format::Lcov if args.open => {
@@ -489,39 +753,41 @@ impl Invocation {
             Format::Lcov => {
                 push("--lcov");
                 push("--output-path");
-                push(
+                push(utf8_arg(
                     args.output
                         .as_deref()
-                        .unwrap_or(std::path::Path::new("lcov.info"))
-                        .to_str()
-                        .unwrap_or("lcov.info"),
-                );
+                        .unwrap_or(std::path::Path::new("lcov.info")),
+                    "--output",
+                )?);
             }
             Format::Html => {
                 push("--html");
                 if let Some(path) = &args.output {
                     push("--output-dir");
-                    push(path.to_str().unwrap_or("target/llvm-cov/html"));
+                    push(utf8_arg(path, "--output")?);
                 }
+            }
+            Format::Json if args.open => {
+                return Err(CliError(
+                    "--open only applies to the HTML report; drop --open, or use \
+                     --format html instead of --format json"
+                        .to_string(),
+                ))
             }
             Format::Json => {
                 push("--json");
                 push("--summary-only");
                 push("--output-path");
-                push(
+                push(utf8_arg(
                     args.output
                         .as_deref()
-                        .unwrap_or(std::path::Path::new(JSON_OUTPUT_PATH))
-                        .to_str()
-                        .unwrap_or(JSON_OUTPUT_PATH),
-                );
+                        .unwrap_or(std::path::Path::new(JSON_OUTPUT_PATH)),
+                    "--output",
+                )?);
             }
         }
 
         if args.open {
-            if !matches!(args.format, Format::Html) {
-                push("--html");
-            }
             push("--open");
         }
 
@@ -532,6 +798,14 @@ impl Invocation {
         for test in &args.tests {
             push("--test");
             push(test);
+        }
+
+        for feature in &args.features {
+            push("--features");
+            push(feature);
+        }
+        if args.no_default_features {
+            push("--no-default-features");
         }
 
         if let Some(pct) = args.fail_under {
@@ -599,14 +873,34 @@ impl Invocation {
     }
 }
 
-/// Shell-style: `NAME=value ... cargo llvm-cov test ...`. Arguments are
-/// printed as-is; none that [`Invocation::new`] builds contain spaces.
+/// Quotes `arg` for display so argument boundaries are unambiguous: plain
+/// words print as-is; anything else (spaces, quotes, the empty string) is
+/// wrapped in single quotes with embedded `'` written as `'\''`.
+fn shell_quote(arg: &str) -> String {
+    let plain = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./=:,@%+".contains(c));
+    if plain {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+/// Shell-style: `NAME=value ... cargo llvm-cov test ...`, with each argument
+/// quoted by [`shell_quote`] where needed. Display only; the child receives
+/// the original arguments.
 impl std::fmt::Display for Invocation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for (name, value) in &self.envs {
             write!(f, "{name}={value} ")?;
         }
-        write!(f, "{} {}", self.program, self.args.join(" "))
+        write!(f, "{}", self.program)?;
+        for arg in &self.args {
+            write!(f, " {}", shell_quote(arg))?;
+        }
+        Ok(())
     }
 }
 
@@ -653,12 +947,21 @@ fn version_command(offline: bool) -> Command {
     command.args(["llvm-cov", "--version"]);
     if offline {
         command.env("CARGO_NET_OFFLINE", "true");
+/// The `cargo llvm-cov --version` probe, run in `dir` when given so it
+/// resolves the same project toolchain as the coverage run.
+fn version_command(dir: Option<&Path>) -> Command {
+    let mut command = Command::new("cargo");
+    command.args(["llvm-cov", "--version"]);
+    if let Some(dir) = dir {
+        command.current_dir(dir);
     }
     command
 }
 
 fn check_llvm_cov_version(offline: bool) -> Result<(), CliError> {
     let output = version_command(offline)
+fn check_llvm_cov_version(dir: Option<&Path>) -> Result<(), CliError> {
+    let output = version_command(dir)
         .output()
         .map_err(|err| {
             CliError(format!(
@@ -673,10 +976,33 @@ fn check_llvm_cov_version(offline: bool) -> Result<(), CliError> {
     validate_version(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// True when `path` is a regular file the current user may execute. On
+/// non-Unix platforms any regular file counts.
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// True when an executable named `opener` exists in a `PATH`-style list.
+fn opener_in_path(path: Option<&std::ffi::OsStr>, opener: &str) -> bool {
+    path.is_some_and(|path| {
+        std::env::split_paths(path).any(|directory| is_executable_file(&directory.join(opener)))
+    })
+}
+
 /// Check for the platform's browser opener before running coverage, so that
 /// a missing opener produces a concrete diagnostic instead of a cryptic
 /// non-zero exit status from cargo-llvm-cov. Does not contact the network.
-fn ensure_opener_available() -> Result<(), CliError> {
+fn ensure_opener_available(index: &Path) -> Result<(), CliError> {
     #[cfg(target_os = "windows")]
     let opener = "cmd.exe";
     #[cfg(target_os = "macos")]
@@ -684,12 +1010,10 @@ fn ensure_opener_available() -> Result<(), CliError> {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let opener = "xdg-open";
 
-    let available = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).any(|directory| directory.join(opener).is_file()))
-        .unwrap_or(false);
-    if !available {
+    if !opener_in_path(std::env::var_os("PATH").as_deref(), opener) {
         return Err(CliError(format!(
-            "--open needs {opener} in PATH on this platform; install the opener or omit --open and open target/llvm-cov/html/index.html manually"
+            "--open needs {opener} in PATH on this platform; install the opener or omit --open and open {} manually",
+            index.display()
         )));
     }
     Ok(())
@@ -712,6 +1036,9 @@ mod tests {
             offline: false,
             dry_run_json: false,
             uncovered: None,
+            features: Vec::new(),
+            no_default_features: false,
+            min_file_lines: None,
             test_args: Vec::new(),
         }
     }
@@ -1190,6 +1517,255 @@ mod tests {
         assert_eq!(
             uncovered_files(&json),
             Ok(vec!["src/uncovered.rs".to_string()])
+    fn export_version_must_be_numeric_major_minor_patch() {
+        assert!(validate_json_summary(&SAMPLE.replace("\"2.0.1\"", "\"2.7.19\"")).is_ok());
+        for bad in ["2.invalid", "2", "", "2.0", "2.0.1.9", "2..1", "2.0.-1"] {
+            let err = rejection(&SAMPLE.replace("\"2.0.1\"", &format!("\"{bad}\"")));
+            assert!(err.contains("malformed"), "{bad}: {err}");
+            assert!(err.contains(&format!("{bad:?}")), "{bad}: {err}");
+        }
+        assert!(rejection(&SAMPLE.replace("\"2.0.1\"", "\"3.0.0\"")).contains("unsupported"));
+    }
+
+    #[test]
+    fn percent_must_agree_with_covered_and_count() {
+        let one_third = SAMPLE.replace(
+            LINES,
+            r#""lines": {"count": 3, "covered": 1, "percent": 33.33}"#,
+        );
+        assert!(validate_json_summary(&one_third).is_ok());
+
+        let contradictory = SAMPLE.replace(
+            LINES,
+            r#""lines": {"count": 4, "covered": 1, "percent": 100}"#,
+        );
+        let err = rejection(&contradictory);
+        assert!(err.contains("data[0].totals.lines.percent"), "{err}");
+        assert!(err.contains("contradicts"), "{err}");
+
+        let huge = SAMPLE.replace(
+            LINES,
+            r#""lines": {"count": 18446744073709551615, "covered": 18446744073709551615, "percent": 100}"#,
+        );
+        assert!(validate_json_summary(&huge).is_ok());
+    }
+
+    #[test]
+    fn features_are_forwarded_before_the_harness_separator() {
+        let mut request = args(Format::Text, None, false);
+        request.packages = vec!["vault".into()];
+        request.features = vec!["testutils".into(), "extra".into()];
+        request.no_default_features = true;
+        request.test_args = vec!["--features".into()];
+        assert_eq!(
+            cargo_args(&request, normal()),
+            [
+                "llvm-cov",
+                "test",
+                "--package",
+                "vault",
+                "--features",
+                "testutils",
+                "--features",
+                "extra",
+                "--no-default-features",
+                "--",
+                "--features"
+            ]
+        );
+    }
+
+    fn files_summary(files: serde_json::Value) -> String {
+        serde_json::json!({ "data": [{ "files": files }] }).to_string()
+    }
+
+    fn file_entry(name: &str, count: u64, percent: f64) -> serde_json::Value {
+        serde_json::json!({
+            "filename": name,
+            "summary": { "lines": { "count": count, "covered": 0, "percent": percent } }
+        })
+    }
+
+    #[test]
+    fn per_file_floor_names_the_file_below_the_threshold() {
+        let json = files_summary(serde_json::json!([
+            file_entry("src/a.rs", 100, 95.0),
+            file_entry("src/b.rs", 10, 10.0),
+        ]));
+        let err = check_file_floor(&json, 50.0).expect_err("b.rs is below the floor");
+        assert!(err.contains("src/b.rs"), "{err}");
+        assert!(!err.contains("src/a.rs"), "{err}");
+        assert!(check_file_floor(&json, 10.0).is_ok());
+    }
+
+    #[test]
+    fn per_file_floor_skips_files_without_instrumented_lines() {
+        let json = files_summary(serde_json::json!([file_entry("src/empty.rs", 0, 0.0)]));
+        assert!(check_file_floor(&json, 100.0).is_ok());
+    }
+
+    #[test]
+    fn min_file_lines_requires_the_json_format() {
+        let mut request = args(Format::Text, None, false);
+        request.min_file_lines = Some(50.0);
+        let err = Invocation::new(&request, normal()).expect_err("text has no per-file data");
+        assert!(err.0.contains("--format json"), "{err}");
+        request.format = Format::Json;
+        assert!(Invocation::new(&request, normal()).is_ok());
+    fn report_destination_resolves_against_the_manifest_directory() {
+        let manifest = Some(Path::new("/proj/Cargo.toml"));
+        let json = args(Format::Json, None, false);
+        assert_eq!(
+            report_destination(&json, manifest),
+            Some(PathBuf::from("/proj/coverage.json"))
+        );
+        assert_eq!(
+            report_destination(&json, None),
+            Some(PathBuf::from("coverage.json"))
+        );
+
+        let mut nested = args(Format::Json, None, false);
+        nested.output = Some("out/c.json".into());
+        assert_eq!(
+            report_destination(&nested, manifest),
+            Some(PathBuf::from("/proj/out/c.json"))
+        );
+
+        nested.output = Some("/abs/c.json".into());
+        assert_eq!(
+            report_destination(&nested, manifest),
+            Some(PathBuf::from("/abs/c.json"))
+        );
+        assert_eq!(
+            report_destination(&args(Format::Text, None, false), manifest),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_executable_opener_does_not_count_as_available() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("testkit-opener-{}", std::process::id()));
+        let plain = base.join("plain");
+        let exec = base.join("exec");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&exec).unwrap();
+        std::fs::write(plain.join("xdg-open"), "").unwrap();
+        std::fs::write(exec.join("xdg-open"), "").unwrap();
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(plain.join("xdg-open"), mode(0o644)).unwrap();
+        std::fs::set_permissions(exec.join("xdg-open"), mode(0o755)).unwrap();
+
+        let only_plain = std::env::join_paths([&plain]).unwrap();
+        assert!(!opener_in_path(Some(only_plain.as_os_str()), "xdg-open"));
+        let both = std::env::join_paths([&plain, &exec]).unwrap();
+        assert!(opener_in_path(Some(both.as_os_str()), "xdg-open"));
+        assert!(!opener_in_path(None, "xdg-open"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn html_index_is_checked_at_the_effective_destination() {
+        let base = std::env::temp_dir().join(format!("testkit-html-{}", std::process::id()));
+        let empty_dir = base.join("empty");
+        let custom = base.join("custom");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::write(custom.join("index.html"), "<html></html>").unwrap();
+
+        let mut request = args(Format::Html, None, false);
+        request.output = Some(empty_dir);
+        let missing = html_index_path(&request, None);
+        let err = check_html_index(&missing).expect_err("directory without an index");
+        assert!(err.0.contains("index.html"), "{err}");
+
+        request.output = Some(custom);
+        assert!(check_html_index(&html_index_path(&request, None)).is_ok());
+        assert!(wants_html(&request));
+        assert!(wants_html(&args(Format::Text, None, true)));
+        assert!(!wants_html(&args(Format::Lcov, None, false)));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn version_preflight_runs_in_the_requested_directory() {
+        let external = version_command(Some(Path::new("/external/project")));
+        assert_eq!(
+            external.get_current_dir(),
+            Some(Path::new("/external/project"))
+        );
+        assert_eq!(version_command(None).get_current_dir(), None);
+        let args: Vec<_> = external.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args, ["llvm-cov", "--version"]);
+    fn manifest_path_is_resolved_for_the_child_directory() {
+        let mut request = args(Format::Text, None, false);
+        request.manifest_path = Some("examples/my vault/Cargo.toml".into());
+        let resolved = with_resolved_manifest(
+            Invocation::new(&request, normal()).unwrap(),
+            Path::new("/work/examples/my vault/Cargo.toml"),
+        );
+        assert!(resolved
+            .args
+            .windows(2)
+            .any(|w| w == ["--manifest-path", "/work/examples/my vault/Cargo.toml"]));
+
+        request.manifest_path = Some("/abs/Cargo.toml".into());
+        let absolute = with_resolved_manifest(
+            Invocation::new(&request, normal()).unwrap(),
+            Path::new("/abs/Cargo.toml"),
+        );
+        assert!(absolute
+            .args
+            .windows(2)
+            .any(|w| w == ["--manifest-path", "/abs/Cargo.toml"]));
+    }
+
+    #[test]
+    fn shell_quote_keeps_argument_boundaries_distinct() {
+        assert_eq!(shell_quote("--output-path"), "--output-path");
+        assert_eq!(shell_quote("build reports/a.txt"), "'build reports/a.txt'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn dry_run_display_quotes_but_the_child_gets_original_arguments() {
+        let mut request = args(Format::Text, None, false);
+        request.output = Some("build reports/a.txt".into());
+        request.test_args = vec!["two words".into(), String::new(), "it's".into()];
+        let invocation = Invocation::new(&request, normal()).unwrap();
+        assert_eq!(
+            invocation.to_string(),
+            "cargo llvm-cov test --output-path 'build reports/a.txt' -- 'two words' '' 'it'\\''s'"
+        );
+        let cmd = invocation.command();
+        let forwarded: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(forwarded, invocation.args);
+    }
+
+    #[test]
+    fn html_index_advice_follows_the_selected_destination() {
+        let default = args(Format::Html, None, true);
+        assert_eq!(
+            html_index_path(&default, None),
+            Path::new("target/llvm-cov/html/index.html")
+        );
+
+        let mut custom = args(Format::Html, None, true);
+        custom.output = Some("out/cov".into());
+        assert_eq!(
+            html_index_path(&custom, None),
+            Path::new("out/cov/index.html")
+        );
+        assert_eq!(
+            html_index_path(&custom, Some(Path::new("/work/Cargo.toml"))),
+            Path::new("/work/out/cov/index.html")
+        );
+        custom.output = Some("/abs/cov".into());
+        assert_eq!(
+            html_index_path(&custom, Some(Path::new("/work/Cargo.toml"))),
+            Path::new("/abs/cov/index.html")
         );
     }
 
@@ -1203,5 +1779,102 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), json);
         let _ = std::fs::remove_file(&path);
         assert!(report_uncovered(&path).is_err());
+    fn drain_tail_bounds_retained_output_and_reports_truncation() {
+        use std::io::Read as _;
+        let (kept, truncated) = drain_tail(std::io::repeat(b'x').take(1_000_000), 16);
+        assert_eq!(kept.len(), 16);
+        assert!(truncated);
+
+        let (kept, truncated) = drain_tail(&b"short"[..], 16);
+        assert_eq!(kept, b"short");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn stderr_tail_renders_a_truncation_notice_only_when_needed() {
+        let silent = StderrTail {
+            bytes: Vec::new(),
+            truncated: false,
+        };
+        assert_eq!(silent.render(), "");
+
+        let cut = StderrTail {
+            bytes: b"boom\n".to_vec(),
+            truncated: true,
+        };
+        let rendered = cut.render();
+        assert!(rendered.contains("truncated to the last"), "{rendered}");
+        assert!(rendered.ends_with("boom"), "{rendered}");
+    fn text_report_is_forwarded_only_without_a_file_or_browser() {
+        assert!(forwards_stdout(&args(Format::Text, None, false)));
+        assert!(!forwards_stdout(&args(Format::Text, None, true)));
+        let mut file_report = args(Format::Text, None, false);
+        file_report.output = Some("report.txt".into());
+        assert!(!forwards_stdout(&file_report));
+        for format in [Format::Lcov, Format::Html, Format::Json] {
+            assert!(!forwards_stdout(&args(format, None, false)));
+        }
+    }
+
+    #[test]
+    fn open_with_json_is_rejected_before_anything_runs() {
+        let err = Invocation::new(&args(Format::Json, None, true), normal())
+            .expect_err("--json and --html conflict in cargo-llvm-cov");
+        assert!(err.0.contains("--format json"), "{err}");
+        assert!(Invocation::new(&args(Format::Json, None, false), normal()).is_ok());
+        assert!(Invocation::new(&args(Format::Html, None, true), normal()).is_ok());
+    }
+
+    #[test]
+    fn implicit_and_explicit_html_open_use_the_same_directory_arguments() {
+        let mut implicit = args(Format::Text, None, true);
+        implicit.output = Some("report".into());
+        let mut explicit = args(Format::Html, None, true);
+        explicit.output = Some("report".into());
+        let implicit = cargo_args(&implicit, normal());
+        assert_eq!(implicit, cargo_args(&explicit, normal()));
+        assert!(implicit
+            .windows(2)
+            .any(|pair| pair == ["--output-dir", "report"]));
+        assert!(!implicit.iter().any(|arg| arg == "--output-path"));
+    }
+
+    #[test]
+    fn text_file_report_keeps_the_output_path_flag() {
+        let mut request = args(Format::Text, None, false);
+        request.output = Some("report.txt".into());
+        assert!(cargo_args(&request, normal())
+            .windows(2)
+            .any(|pair| pair == ["--output-path", "report.txt"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_are_rejected_instead_of_replaced() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = PathBuf::from(std::ffi::OsString::from_vec(vec![b'o', 0xff]));
+        for format in [Format::Text, Format::Lcov, Format::Html, Format::Json] {
+            let mut request = args(format, None, false);
+            request.output = Some(bad.clone());
+            let err = Invocation::new(&request, normal()).expect_err("non-UTF-8 output");
+            assert!(err.0.contains("not valid UTF-8"), "{err}");
+        }
+        let mut request = args(Format::Text, None, false);
+        request.manifest_path = Some(bad);
+        assert!(Invocation::new(&request, normal()).is_err());
+    }
+
+    #[test]
+    fn unicode_paths_with_spaces_pass_through_unchanged() {
+        let mut request = args(Format::Lcov, None, false);
+        request.output = Some("my reports/résumé lcov.info".into());
+        request.manifest_path = Some("my crate/Cargo.toml".into());
+        let cargo = cargo_args(&request, normal());
+        assert!(cargo
+            .windows(2)
+            .any(|pair| pair == ["--output-path", "my reports/résumé lcov.info"]));
+        assert!(cargo
+            .windows(2)
+            .any(|pair| pair == ["--manifest-path", "my crate/Cargo.toml"]));
     }
 }
